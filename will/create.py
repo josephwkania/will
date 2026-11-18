@@ -479,6 +479,24 @@ def apply_scatter_profile(
     return scattered / scattered.max()
 
 
+def frequency_coordinates(chan_freqs: np.ndarray) -> Tuple[float, np.ndarray]:
+    """
+    Channel positions on a frequency axis, in units of the channel width.
+
+    Counted up from the lowest channel frequency, so a frequency maps to the
+    same position whether the channels ascend or descend. Use this to place
+    a profile given in MHz on the channel axis.
+
+    Args:
+        chan_freqs: Channel frequencies [MHz], in either order.
+
+    Returns:
+        Channel width [MHz], position of each channel.
+    """
+    channel_bw = np.abs(chan_freqs[0] - chan_freqs[1])
+    return channel_bw, np.around((chan_freqs - chan_freqs.min()) / channel_bw)
+
+
 def optimal_boxcar_width(
     time_profile: np.ndarray, boxcar_widths: np.ndarray
 ) -> np.int64:
@@ -606,7 +624,7 @@ class SimpleGaussPulse:
             )
         # offset_to_pulse_max = pulse_time_profile.argmax()
 
-        channel_bw = np.abs(self.chan_freqs[0] - self.chan_freqs[1])
+        channel_bw, freq_coords = frequency_coordinates(self.chan_freqs)
         sigma_freq_samples = np.around(self.sigma_freq / channel_bw)
         freq_center_index = np.around(
             (self.center_freq - self.chan_freqs.min()) / channel_bw
@@ -614,7 +632,7 @@ class SimpleGaussPulse:
         self.nchans = self.chan_freqs.size
         self.chan_indices = np.arange(0, self.nchans)
         self.pulse_freq_profile = gaussian(
-            self.chan_indices,
+            freq_coords,
             mu=freq_center_index,
             sig=sigma_freq_samples,
         )
@@ -884,14 +902,13 @@ class GaussPulse:
         """
         logging.debug("Creating pulse profile.")
 
-        channel_bw = np.abs(self.chan_freqs[0] - self.chan_freqs[1])
+        channel_bw, chan_indices = frequency_coordinates(self.chan_freqs)
         sigmas_freq_samples = np.around(self.sigma_freqs / channel_bw)
 
         freq_center_indices = np.around(
             (self.center_freqs - self.chan_freqs.min()) / channel_bw
         ).astype(int)
         self.nchans = self.chan_freqs.size
-        chan_indices = np.arange(self.nchans, 0, step=-1)
 
         if self.dm_interchan_smear:
             boxcar_widths = calculate.calculate_dm_boxcar_widths(

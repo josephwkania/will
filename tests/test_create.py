@@ -484,3 +484,40 @@ class TestDynamicCreator:
 
         clone_shape = create.clone_spectra(self.dynamic, median_filter_length=2).shape
         assert clone_shape == self.dynamic.shape
+
+
+@pytest.mark.parametrize("descending", [True, False])
+def test_center_freq_channel_order(descending):
+    """
+    center_freq lands at the requested frequency in both channel orders.
+    """
+    chan_freqs = np.linspace(960.0, 1919.0, 4096)
+    if descending:
+        chan_freqs = chan_freqs[::-1].copy()
+    channel_bw = np.abs(chan_freqs[1] - chan_freqs[0])
+    center_freq = 1400.0
+    common = {
+        "dm": 0,
+        "tau": 0,
+        "chan_freqs": chan_freqs,
+        "tsamp": 0.000256,
+        "spectral_index_alpha": 0,
+        "nscint": 0,
+        "phi": 0,
+    }
+    simple = create.SimpleGaussPulse(
+        sigma_time=0.001, sigma_freq=100, center_freq=center_freq, **common
+    )
+    multi = create.GaussPulse(
+        relative_intensities=[1],
+        sigma_times=[0.001],
+        sigma_freqs=[100],
+        center_freqs=[center_freq],
+        pulse_thetas=[0],
+        offsets=[0],
+        **common,
+    )
+    simple_peak = chan_freqs[simple.pulse_freq_profile.argmax()]
+    multi_peak = chan_freqs[multi.pulse_pdf.sum(axis=0).argmax()]
+    assert np.abs(simple_peak - center_freq) <= channel_bw
+    assert np.abs(multi_peak - center_freq) <= channel_bw
