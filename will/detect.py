@@ -2,6 +2,7 @@
 """
 Pulse analysis routine
 """
+
 import logging
 import os
 from dataclasses import dataclass

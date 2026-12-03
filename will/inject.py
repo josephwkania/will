@@ -2,6 +2,7 @@
 """
 Pulse injection routines
 """
+
 import logging
 import queue
 from typing import Union
