@@ -568,7 +568,8 @@ class TestRescalePulse:
             freq_factor=None,
         )
         time_samples, time_freqs = folded_time.shape
-        assert time_samples == self.simple_pulse_sampled.shape[0] // time_factor
+        # rescale_pulse pads a length that is not a multiple of the factor
+        assert time_samples == -(-self.simple_pulse_sampled.shape[0] // time_factor)
         assert time_freqs == self.simple_pulse_sampled.shape[1]
         assert self.pulse_energy == folded_time.sum()
 
@@ -584,7 +585,7 @@ class TestRescalePulse:
         )
         time_samples, time_freqs = folded_freq.shape
         assert time_samples == self.simple_pulse_sampled.shape[0]
-        assert time_freqs == self.simple_pulse_sampled.shape[1] // freq_factor
+        assert time_freqs == -(-self.simple_pulse_sampled.shape[1] // freq_factor)
         assert self.pulse_energy == folded_freq.sum()
 
     def test_fold_in_both(self):
@@ -599,6 +600,6 @@ class TestRescalePulse:
             freq_factor=freq_factor,
         )
         time_samples, time_freqs = folded.shape
-        assert time_samples == self.simple_pulse_sampled.shape[0] // time_factor
-        assert time_freqs == self.simple_pulse_sampled.shape[1] // freq_factor
+        assert time_samples == -(-self.simple_pulse_sampled.shape[0] // time_factor)
+        assert time_freqs == -(-self.simple_pulse_sampled.shape[1] // freq_factor)
         assert self.pulse_energy == folded.sum()

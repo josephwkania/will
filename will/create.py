@@ -12,7 +12,7 @@ import numpy as np
 from jess.calculators import median_abs_deviation_med, to_dtype
 from jess.dispersion import dedisperse, delay_lost
 from jess.fitters import median_fitter
-from scipy import integrate, interpolate, ndimage, signal, stats
+from scipy import integrate, interpolate, ndimage, signal, special, stats
 
 from . import calculate
 
@@ -83,6 +83,98 @@ def skewed_gauss(
     c = 0.5 * ((sin_t_2 / xstd_2) + (cos_t_2 / ystd_2))
 
     return np.exp(-((a * xdiff**2) + (b * xdiff * ydiff) + (c * ydiff**2)))
+
+
+def _check_widths(*widths) -> None:
+    """
+    Raise ValueError unless every width is positive.
+    """
+    for width in widths:
+        if np.any(np.asarray(width) <= 0):
+            raise ValueError(f"Widths must be positive, got {width}")
+
+
+def gaussian_sample_average(domain: np.ndarray, mu: float, sig: float) -> np.ndarray:
+    """
+    The Gaussian of `gaussian` averaged over unit-width samples.
+
+    Sample n covers n - 1/2 to n + 1/2, so each value is the pulse's flux in
+    that sample. The total is sig * sqrt(2 pi) for any width; for sig of a few
+    samples or more the values equal `gaussian` to within about
+    1 / (24 sig**2). A pulse narrower than a sample is not lost or moved to a
+    whole sample, as point values would do: its flux is shared between the
+    samples it falls in.
+
+    Args:
+        domain: Sample positions.
+
+        mu: Center location, need not be a whole sample.
+
+        sig: Width [samples], need not be a whole number.
+
+    Returns:
+        Average of the amplitude-one Gaussian over each sample.
+    """
+    _check_widths(sig)
+    scale = np.sqrt(2) * sig
+    upper = special.erf((domain + 0.5 - mu) / scale)
+    lower = special.erf((domain - 0.5 - mu) / scale)
+    return sig * np.sqrt(np.pi / 2) * (upper - lower)
+
+
+def skewed_gauss_sample_average(
+    x: np.ndarray,
+    y: np.ndarray,
+    x_mu: float,
+    y_mu: float,
+    x_sig: float,
+    y_sig: float,
+    theta: float,
+) -> np.ndarray:
+    """
+    The 2D Gaussian of `skewed_gauss` averaged over unit-width samples in y.
+
+    At a fixed x the rotated Gaussian is a 1D Gaussian in y, so the average
+    over each y sample (y - 1/2 to y + 1/2) is exact for any angle. x is
+    evaluated at points. Equals `skewed_gauss` for widths of a few samples or
+    more, and stays right for pulses narrower than a sample or centred between
+    samples.
+
+    Args:
+        x: Horizontal Domain from np.meshgrid.
+
+        y: Vertical Domain from np.meshgrid.
+
+        x_mu: Horizontal Location.
+
+        y_mu: Vertical Location, need not be a whole sample.
+
+        x_sig: Horizontal sigma.
+
+        y_sig: Vertical sigma, need not be a whole number.
+
+        theta: Rotation angle increasing counterclockwise [radians].
+
+    Returns:
+        2D Gaussian with amplitude one, averaged over each y sample.
+    """
+    _check_widths(x_sig, y_sig)
+    cos_t_2 = np.cos(theta) ** 2
+    sin_t_2 = np.sin(theta) ** 2
+    sin_2t = np.sin(2.0 * theta)
+    xstd_2 = x_sig**2
+    ystd_2 = y_sig**2
+    a = 0.5 * ((cos_t_2 / xstd_2) + (sin_t_2 / ystd_2))
+    b = 0.5 * ((sin_2t / xstd_2) - (sin_2t / ystd_2))
+    c = 0.5 * ((sin_t_2 / xstd_2) + (cos_t_2 / ystd_2))
+    xdiff = x - x_mu
+    # a x^2 + b x y + c y^2 = c (y + b x / 2c)^2 + (a - b^2 / 4c) x^2
+    y_center = y_mu - b * xdiff / (2 * c)
+    amplitude = np.exp(-(a - b**2 / (4 * c)) * xdiff**2)
+    root_c = np.sqrt(c)
+    upper = special.erf(root_c * (y + 0.5 - y_center))
+    lower = special.erf(root_c * (y - 0.5 - y_center))
+    return amplitude * np.sqrt(np.pi) / (2 * root_c) * (upper - lower)
 
 
 def pulse_with_tail(times: np.ndarray, tau: float = 50) -> np.ndarray:
@@ -667,12 +759,15 @@ class SimpleGaussPulse:
         """
         logging.debug("Creating time profile.")
 
-        sigma_time_samples = np.around(self.sigma_time / self.tsamp)
-        self.gauss_width = int(8 * sigma_time_samples)
-        self.pulse_width = int(self.gauss_width + np.around(8 * self.tau))
+        # widths and centres are not rounded to whole samples or channels:
+        # the profiles are averaged over each sample instead
+        sigma_time_samples = self.sigma_time / self.tsamp
+        _check_widths(sigma_time_samples)
+        self.gauss_width = int(np.ceil(8 * sigma_time_samples)) + 1
+        self.pulse_width = int(self.gauss_width + np.ceil(8 * max(self.tau, 0)))
         self.time_indices = np.arange(0, self.pulse_width)
-        self.pulse_time_profile = gaussian(
-            self.time_indices, mu=self.gauss_width // 2, sig=sigma_time_samples
+        self.pulse_time_profile = gaussian_sample_average(
+            self.time_indices, mu=4 * sigma_time_samples, sig=sigma_time_samples
         )
         if self.tau > 0:
             self.pulse_time_profile = apply_scatter_profile(
@@ -684,13 +779,11 @@ class SimpleGaussPulse:
         # offset_to_pulse_max = pulse_time_profile.argmax()
 
         channel_bw, freq_coords = frequency_coordinates(self.chan_freqs)
-        sigma_freq_samples = np.around(self.sigma_freq / channel_bw)
-        freq_center_index = np.around(
-            (self.center_freq - self.chan_freqs.min()) / channel_bw
-        ).astype(int)
+        sigma_freq_samples = self.sigma_freq / channel_bw
+        freq_center_index = (self.center_freq - self.chan_freqs.min()) / channel_bw
         self.nchans = self.chan_freqs.size
         self.chan_indices = np.arange(0, self.nchans)
-        self.pulse_freq_profile = gaussian(
+        self.pulse_freq_profile = gaussian_sample_average(
             freq_coords,
             mu=freq_center_index,
             sig=sigma_freq_samples,
@@ -963,12 +1056,12 @@ class GaussPulse:
         """
         logging.debug("Creating pulse profile.")
 
+        # widths, centres and offsets are not rounded to whole samples or
+        # channels: each component is averaged over each time sample instead
         channel_bw, chan_indices = frequency_coordinates(self.chan_freqs)
-        sigmas_freq_samples = np.around(self.sigma_freqs / channel_bw)
+        sigmas_freq_samples = self.sigma_freqs / channel_bw
 
-        freq_center_indices = np.around(
-            (self.center_freqs - self.chan_freqs.min()) / channel_bw
-        ).astype(int)
+        freq_center_indices = (self.center_freqs - self.chan_freqs.min()) / channel_bw
         self.nchans = self.chan_freqs.size
 
         if self.dm_interchan_smear:
@@ -987,16 +1080,22 @@ class GaussPulse:
             if self.tau > 0
             else 0
         )
-        sigmas_time_samples = np.around(self.sigma_times / self.tsamp)
-        self.offsets = np.around(self.offsets / self.tsamp)
+        sigmas_time_samples = self.sigma_times / self.tsamp
+        _check_widths(sigmas_time_samples, sigmas_freq_samples)
+        self.offsets = self.offsets / self.tsamp
         gauss_widths = 8 * sigmas_time_samples
-        self.pulse_width = int(
-            gauss_widths[0]
-            + gauss_widths[-1]
-            + self.offsets.sum()
-            + np.around(8 * tau_max)
-            + 3 * (np.sin(self.pulse_thetas) * sigmas_freq_samples).argmax()
-            + max_dm_boxcar,
+        self.pulse_width = (
+            int(
+                np.ceil(
+                    gauss_widths[0]
+                    + gauss_widths[-1]
+                    + self.offsets.sum()
+                    + 8 * tau_max
+                    + 3 * (np.sin(self.pulse_thetas) * sigmas_freq_samples).argmax()
+                    + max_dm_boxcar
+                )
+            )
+            + 1
         )
         time_indices = np.arange(0, self.pulse_width)
         chan_indices, time_indices = np.meshgrid(chan_indices, time_indices)
@@ -1004,11 +1103,13 @@ class GaussPulse:
         self.pulse_pdf = np.zeros((self.pulse_width, self.nchans))
         for j in range(self.relative_intensities.size):
             logging.debug("Adding pulse #%i", j)
-            self.pulse_pdf += self.relative_intensities[j] * skewed_gauss(
+            self.pulse_pdf += self.relative_intensities[
+                j
+            ] * skewed_gauss_sample_average(
                 x=chan_indices,
                 y=time_indices,
                 x_mu=freq_center_indices[j],
-                y_mu=self.offsets[j] + gauss_widths[0] // 2,
+                y_mu=self.offsets[j] + gauss_widths[0] / 2,
                 x_sig=sigmas_freq_samples[j],
                 y_sig=sigmas_time_samples[j],
                 theta=self.pulse_thetas[j],
