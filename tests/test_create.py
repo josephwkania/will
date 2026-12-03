@@ -734,6 +734,129 @@ def test_skewed_gauss_sample_average(theta, y_sig):
     np.testing.assert_allclose(averaged, expected, atol=2e-6)
 
 
+@pytest.mark.parametrize("theta", [0, np.pi / 7])
+@pytest.mark.parametrize("y_sig", [0.3, 2.0])
+@pytest.mark.parametrize("smear", [0.2, 0.9, 7.5])
+def test_skewed_gauss_sample_average_smear(theta, y_sig, smear):
+    """
+    Smearing equals averaging the unsmeared profile over centres spread
+    across the boxcar (numerically), keeps the total and the centroid, and
+    adds smear**2 / 12 to the variance, also for boxcars under a sample.
+    """
+    chans, times = np.meshgrid(np.arange(0, 40.0), np.arange(-20.0, 60.0))
+    kwargs = {"x_mu": 18.4, "x_sig": 6.0, "y_sig": y_sig, "theta": theta}
+    smeared = create.skewed_gauss_sample_average(
+        chans, times, y_mu=20.3, smear=smear, **kwargs
+    )
+    shifts = (np.arange(2000) + 0.5) / 2000 * smear - smear / 2
+    expected = np.mean(
+        [
+            create.skewed_gauss_sample_average(chans, times, y_mu=20.3 + u, **kwargs)
+            for u in shifts
+        ],
+        axis=0,
+    )
+    np.testing.assert_allclose(smeared, expected, atol=1e-6)
+    plain = create.skewed_gauss_sample_average(chans, times, y_mu=20.3, **kwargs)
+    np.testing.assert_allclose(smeared.sum(axis=0), plain.sum(axis=0), rtol=1e-10)
+
+    def moments(profile):
+        mean = (profile * times).sum(axis=0) / profile.sum(axis=0)
+        var = (profile * (times - mean) ** 2).sum(axis=0) / profile.sum(axis=0)
+        return mean, var
+
+    if y_sig >= 1:
+        # the moments of sampled profiles equal those of the continuous ones
+        # only for profiles wider than a sample; narrower ones alias
+        mean_smeared, var_smeared = moments(smeared)
+        mean_plain, var_plain = moments(plain)
+        np.testing.assert_allclose(mean_smeared, mean_plain, atol=1e-9)
+        np.testing.assert_allclose(var_smeared - var_plain, smear**2 / 12, rtol=1e-7)
+
+
+def test_skewed_gauss_sample_average_smear_per_channel():
+    """
+    One smearing width per channel; zero leaves a channel unchanged, and
+    tiny widths approach it continuously. Negative widths are refused.
+    """
+    chans, times = np.meshgrid(np.arange(4.0), np.arange(30.0))
+    kwargs = {"x_mu": 1.5, "y_mu": 12.0, "x_sig": 3.0, "y_sig": 1.0, "theta": 0}
+    widths = np.array([0.0, 1e-6, 0.5, 4.0])
+    smeared = create.skewed_gauss_sample_average(
+        chans, times, smear=widths[None, :], **kwargs
+    )
+    plain = create.skewed_gauss_sample_average(chans, times, **kwargs)
+    np.testing.assert_array_equal(smeared[:, 0], plain[:, 0])
+    np.testing.assert_allclose(smeared[:, 1], plain[:, 1], atol=1e-12)
+    for j in (2, 3):
+        single = create.skewed_gauss_sample_average(
+            chans, times, smear=widths[j], **kwargs
+        )
+        np.testing.assert_array_equal(smeared[:, j], single[:, j])
+    with pytest.raises(ValueError):
+        create.skewed_gauss_sample_average(chans, times, smear=-1.0, **kwargs)
+
+
+@pytest.mark.parametrize("dm", [1.0, 30.0])
+def test_gauss_pulse_dm_smear(dm):
+    """
+    dm_interchan_smear smears each channel by the dispersion delay across
+    it, unrounded: the spectrum and the arrival times are unchanged and each
+    channel's variance grows by smear**2 / 12. Before, the smearing was 10x
+    too small, rounded to whole samples (so it vanished at DM 1), and the
+    boxcars were scaled by 1 / sqrt(width), which tilted the spectrum.
+    """
+    tsamp = 1e-3
+    chan_freqs = np.linspace(400.0, 300.0, 64)
+    common = {
+        "relative_intensities": 1,
+        "sigma_times": 2 * tsamp,
+        "sigma_freqs": 1000.0,
+        "center_freqs": 350.0,
+        "pulse_thetas": 0,
+        "offsets": 0,
+        "dm": dm,
+        "tau": 0,
+        "chan_freqs": chan_freqs,
+        "tsamp": tsamp,
+        "spectral_index_alpha": 0,
+        "nscint": 0,
+        "phi": 0,
+    }
+    plain = create.GaussPulse(**common).expected_pulse(1e6)
+    smeared_pulse = create.GaussPulse(**common, dm_interchan_smear=True)
+    smeared = smeared_pulse.expected_pulse(1e6)
+    width = np.abs(chan_freqs[1] - chan_freqs[0])
+    edges = np.concatenate([chan_freqs - width / 2, chan_freqs + width / 2])
+    edge_delays = calculate.dispersion_delays_samples(dm, edges, tsamp)
+    smear = edge_delays[:64] - edge_delays[64:]
+    np.testing.assert_allclose(smeared_pulse.dm_smear_samples, smear, rtol=1e-12)
+
+    # equal up to the tails cut at the window edges (6e-5 of the pulse)
+    np.testing.assert_allclose(smeared.sum(axis=0), plain.sum(axis=0), rtol=2e-5)
+    times = np.arange(smeared.shape[0])[:, None]
+    plain_times = np.arange(plain.shape[0])[:, None]
+    # the smeared window starts later by the extra lead it needs; the tails
+    # cut at the window edges move centroids by up to 1e-4 samples
+    lead = np.ceil(smear.max() / 2)
+    np.testing.assert_allclose(
+        _channel_centroids(smeared) - lead, _channel_centroids(plain), atol=3e-4
+    )
+
+    def variance(profile, times):
+        mean = _channel_centroids(profile)
+        return (profile * (times - mean) ** 2).sum(axis=0) / profile.sum(axis=0)
+
+    # the tails cut at 4 sigma change the variances by up to 1e-3 samples**2;
+    # at DM 1 the smearing adds 0.003 to 0.006 (and nothing before)
+    np.testing.assert_allclose(
+        variance(smeared, times) - variance(plain, plain_times),
+        smear**2 / 12,
+        rtol=1e-3,
+        atol=1e-3,
+    )
+
+
 def test_simple_pulse_sub_sample_width():
     """
     SimpleGaussPulse keeps widths that are not whole samples. Before, sig was

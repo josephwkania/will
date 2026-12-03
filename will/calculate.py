@@ -187,9 +187,13 @@ def calculate_dm_widths(
     dm: float, channel_width: float, chan_freqs: np.ndarray
 ) -> np.ndarray:
     """
-    Calculate the inter-channel DM smearing. This implements
+    Calculate the intra-channel DM smearing: the difference between the
+    dispersion delays at the bottom and the top edge of each channel.
+
+    To first order this is 8.3 us * DM * channel_width * (chan_freqs / 1 GHz)**-3,
     Burke-Spolaor & Bannister 2018 (https://arxiv.org/pdf/1407.0400.pdf)
-    Eqn 2 in seconds.
+    Eqn 2. The difference is taken exactly, with the same dispersion constant
+    as `dispersion_delays_samples`.
 
     Args:
         dm: The Dispersion Measure [pc/cm^3].
@@ -199,9 +203,11 @@ def calculate_dm_widths(
         chan_freqs: The channel frequencies [MHz].
 
     Returns:
-        inter-channel dm smearing in seconds.
+        Intra-channel dm smearing in seconds.
     """
-    return 8.3 / 10e6 * dm * channel_width * (1000 / chan_freqs) ** 3
+    half = np.abs(channel_width) / 2
+    freqs = np.asarray(chan_freqs, dtype=float)
+    return 4148808.0 / 1000 * dm * ((freqs - half) ** -2 - (freqs + half) ** -2)
 
 
 def dispersion_delays_samples(

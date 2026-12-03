@@ -129,6 +129,7 @@ def skewed_gauss_sample_average(
     x_sig: float,
     y_sig: float,
     theta: float,
+    smear: Union[float, np.ndarray] = 0.0,
 ) -> np.ndarray:
     """
     The 2D Gaussian of `skewed_gauss` averaged over unit-width samples in y.
@@ -138,6 +139,11 @@ def skewed_gauss_sample_average(
     evaluated at points. Equals `skewed_gauss` for widths of a few samples or
     more, and stays right for pulses narrower than a sample or centred between
     samples.
+
+    With smear > 0 the Gaussian is first convolved with a unit-area boxcar
+    smear samples wide, centred on it (intra-channel dispersion smearing). This
+    is also exact for any width, including widths under a sample: it adds
+    smear**2 / 12 to the variance in y and keeps the total and the centre.
 
     Args:
         x: Horizontal Domain from np.meshgrid.
@@ -154,8 +160,12 @@ def skewed_gauss_sample_average(
 
         theta: Rotation angle increasing counterclockwise [radians].
 
+        smear: Width of the boxcar in y [samples], scalar or broadcastable
+               against x and y, e.g. one per channel (Optional).
+
     Returns:
-        2D Gaussian with amplitude one, averaged over each y sample.
+        2D Gaussian with amplitude one (before smearing), averaged over each
+        y sample.
     """
     _check_widths(x_sig, y_sig)
     cos_t_2 = np.cos(theta) ** 2
@@ -171,9 +181,48 @@ def skewed_gauss_sample_average(
     y_center = y_mu - b * xdiff / (2 * c)
     amplitude = np.exp(-(a - b**2 / (4 * c)) * xdiff**2)
     root_c = np.sqrt(c)
-    upper = special.erf(root_c * (y + 0.5 - y_center))
-    lower = special.erf(root_c * (y - 0.5 - y_center))
-    return amplitude * np.sqrt(np.pi) / (2 * root_c) * (upper - lower)
+    z_upper = root_c * (y + 0.5 - y_center)
+    z_lower = root_c * (y - 0.5 - y_center)
+    sample_sum = special.erf(z_upper) - special.erf(z_lower)
+    smear = np.asarray(smear, dtype=float)
+    if np.any(smear < 0):
+        raise ValueError(f"Smearing widths must be non-negative, got {smear}")
+    # half the boxcar in units of z; below 1e-4 the smearing changes the
+    # variance by under 1e-9 sigma^2 and the exact formula loses precision
+    half = root_c * smear / 2
+    smeared = half > 1e-4
+    if np.any(smeared):
+        safe_half = np.where(smeared, half, 1.0)
+        # the average of erf over the boxcar, from its antiderivative
+        boxcar_sum = _erf_antiderivative_sum(
+            z_upper + safe_half,
+            z_upper - safe_half,
+            z_lower + safe_half,
+            z_lower - safe_half,
+        ) / (2 * safe_half)
+        sample_sum = np.where(smeared, np.maximum(boxcar_sum, 0), sample_sum)
+    return amplitude * np.sqrt(np.pi) / (2 * root_c) * sample_sum
+
+
+def _erf_antiderivative_sum(
+    z_a: np.ndarray, z_b: np.ndarray, z_c: np.ndarray, z_d: np.ndarray
+) -> np.ndarray:
+    """
+    F(z_a) - F(z_b) - F(z_c) + F(z_d) for F(z) = z erf(z) + exp(-z^2) / sqrt(pi),
+    whose derivative is erf(z), with z_a >= z_b, z_c >= z_d.
+
+    F(z) = |z| + G(z), where G = exp(-z^2) / sqrt(pi) - |z| erfc(|z|) decays in
+    the tails. The |z| terms cancel exactly when all four have the same sign,
+    so they are left out there, keeping the far tails accurate.
+    """
+
+    def decaying(z):
+        abs_z = np.abs(z)
+        return np.exp(-(z**2)) / np.sqrt(np.pi) - abs_z * special.erfc(abs_z)
+
+    linear = np.abs(z_a) - np.abs(z_b) - np.abs(z_c) + np.abs(z_d)
+    linear = np.where((z_d >= 0) | (z_a <= 0), 0.0, linear)
+    return linear + decaying(z_a) - decaying(z_b) - decaying(z_c) + decaying(z_d)
 
 
 def pulse_with_tail(times: np.ndarray, tau: float = 50) -> np.ndarray:
@@ -1191,8 +1240,10 @@ class GaussPulse:
         bandpass: Scale frequency structure with bandpass if
                   not None (Optional).
 
-        dm_interchan_smear: Interchannel DM smearing simulated by
-                            boxcar convolution (Optional).
+        dm_interchan_smear: Intra-channel DM smearing: each channel's profile
+                            is convolved with a unit-area boxcar as wide as
+                            the dispersion delay across the channel, not
+                            rounded to whole samples (Optional).
     """
 
     relative_intensities: Union[Sequence, float]
@@ -1283,14 +1334,16 @@ class GaussPulse:
         self.nchans = self.chan_freqs.size
 
         if self.dm_interchan_smear:
-            boxcar_widths = calculate.calculate_dm_boxcar_widths(
-                self.dm, self.tsamp, self.chan_freqs
-            )
-            dm_smear_boxcars, max_dm_boxcar = calculate.generate_boxcar_array(
-                boxcar_widths, return_max=True
+            # each channel's smearing [samples], not rounded: it is built into
+            # the profile, so smearing under a sample is kept too
+            self.dm_smear_samples = (
+                calculate.calculate_dm_widths(self.dm, channel_bw, self.chan_freqs)
+                / self.tsamp
             )
         else:
-            max_dm_boxcar = 0
+            self.dm_smear_samples = np.zeros(self.chan_freqs.size)
+        # half the boxcar reaches each side of the pulse
+        smear_half = np.ceil(self.dm_smear_samples.max() / 2)
 
         ref_freq = self.chan_freqs[len(self.chan_freqs) // 2]
         tau_max = (
@@ -1324,14 +1377,14 @@ class GaussPulse:
         )
         # the first component's centre, from the window start (4 sigma unless a
         # tilted component would start before the window)
-        self._time_origin = max(
-            gauss_widths[0] / 2, np.max(-extents[:, 0] - self.offsets)
+        self._time_origin = (
+            max(gauss_widths[0] / 2, np.max(-extents[:, 0] - self.offsets)) + smear_half
         )
         fraction_sample = 1 if np.any(self.dispersion_fractions > 0) else 0
         needed = (
             np.max(self._time_origin + self.offsets + extents[:, 1])
             + 8 * tau_max
-            + max_dm_boxcar
+            + smear_half
         )
         # the previous length, kept as a minimum so untilted pulses are unchanged
         previous = np.ceil(
@@ -1340,7 +1393,7 @@ class GaussPulse:
             + self.offsets.sum()
             + 8 * tau_max
             + 3 * (np.sin(self.pulse_thetas) * sigmas_freq_samples).argmax()
-            + max_dm_boxcar
+            + 2 * smear_half
         )
         self.pulse_width = int(max(previous, np.ceil(needed))) + 1 + fraction_sample
         time_indices = np.arange(0, self.pulse_width)
@@ -1361,6 +1414,7 @@ class GaussPulse:
                 x_sig=sigmas_freq_samples[j],
                 y_sig=sigmas_time_samples[j],
                 theta=self.pulse_thetas[j],
+                smear=self.dm_smear_samples[None, :],
             )
 
         if self.tau > 0:
@@ -1389,14 +1443,6 @@ class GaussPulse:
 
         if self.bandpass is not None:
             self.pulse_pdf *= self.bandpass
-
-        if self.dm_interchan_smear and max_dm_boxcar > 1:
-            # only do the convoulution if the boxcar is bigger than one,
-            # otherwise convolvue_multi_boxcar cuts returns any empty
-            # because it trimes off excess, which there is none.
-            self.pulse_pdf = calculate.convolve_multi_boxcar(
-                self.pulse_pdf, dm_smear_boxcars
-            )
 
     def sample_pulse(
         self,

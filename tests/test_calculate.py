@@ -127,6 +127,31 @@ class TestCalculateDMWidths:
         )
         assert np.all(widths > 0)
 
+    def test_burke_spolaor_bannister(self):
+        """
+        8.3 us per unit DM, per MHz of channel, at 1 GHz (to first order).
+        """
+        smear = calculate.calculate_dm_widths(1000, 1.0, np.array([1000.0]))
+        np.testing.assert_allclose(smear, 8.3e-3, rtol=1e-3)
+
+    def test_exact_edge_delays(self):
+        """
+        Equals the difference of the dispersion delays at the channel edges,
+        also for wide channels at low frequency where the first-order formula
+        is off.
+        """
+        dm, width, tsamp = 300.0, 12.5, 1e-3
+        freqs = np.array([300.0, 350.0, 400.0])
+        edges = np.concatenate([freqs - width / 2, freqs + width / 2])
+        delays = calculate.dispersion_delays_samples(dm, edges, tsamp) * tsamp
+        expected = delays[:3] - delays[3:]
+        np.testing.assert_allclose(
+            calculate.calculate_dm_widths(dm, width, freqs), expected, rtol=1e-12
+        )
+        np.testing.assert_allclose(
+            calculate.calculate_dm_widths(dm, -width, freqs), expected, rtol=1e-12
+        )
+
 
 class TestCalculateDMBoxcarWidths:
     """
@@ -159,7 +184,8 @@ class TestCalculateDMBoxcarWidths:
         widths = calculate.calculate_dm_boxcar_widths(
             dm, self.sampling_time, self.chan_freqs
         )
-        assert widths[0] == 1
+        # 8.3 us * 10000 * 0.234375 * 1.92**-3 = 2.75 ms = 10.7 samples at the top
+        assert widths[0] == 11
         sec_width = calculate.calculate_dm_widths(
             dm, self.chan_width, self.chan_freqs[-1]
         )
