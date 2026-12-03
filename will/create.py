@@ -232,24 +232,31 @@ def arbitrary_array_cdf(
     array: np.ndarray, locations: float, num_samples: int
 ) -> np.ndarray:
     """
-    Calculate the time locations from a given array.
+    Draw locations with probabilities proportional to an array.
 
     Args:
-        times: Array with times to consider.
+        array: Weight of each location (a pulse profile or flattened pulse).
 
-        tau: Pulse width.
+        locations: The location each weight belongs to.
 
+        num_samples: Number of locations to draw.
 
     Returns:
-        Values sampled from pulse with tail distribution.
+        num_samples locations; locations[i] is drawn with probability
+        array[i] / array.sum().
 
     Notes:
-        based on
+        Inverse-CDF sampling, based on
         https://harry45.github.io/blog/2016/10/Sampling-From-Any-Distribution
+        but drawing each index from the cumulative weights directly. The
+        previous version interpolated locations along the CDF and left them to
+        be rounded, which gave location i the probability
+        (array[i] + array[i + 1]) / 2: a shift of half a step towards lower
+        indices, and an error whenever the first weight was more than 0.1% of
+        the total.
     """
     logging.debug("Sampling given array")
-    # if array has negatives, pulse_cdf will not be monotonic
-    # and interpolation is difficult
+    array = np.asarray(array, dtype=float)
     array_min = array.min()
     if array_min < -0.01:
         raise ValueError(
@@ -257,7 +264,8 @@ def arbitrary_array_cdf(
             + f"Found minimum value {array_min}."
         )
     if array_min < 0:
-        array -= array_min
+        # not in place: the array is often the caller's pulse profile
+        array = array - array_min
         logging.warning(
             "Probability array must be non-negative!"
             + " Added %f to the pdf to enforce this."
@@ -266,12 +274,13 @@ def arbitrary_array_cdf(
         )
 
     pulse_cdf = np.cumsum(array)
-    pulse_cdf /= np.max(pulse_cdf)
-    cdf_interp = interpolate.interp1d(pulse_cdf, locations)
-
-    # need some epsilon b/c 0 in not interpolated
-    uniform_rand = np.random.uniform(0.001, 1, num_samples)
-    return cdf_interp(uniform_rand)
+    pulse_cdf /= pulse_cdf[-1]
+    uniform_rand = np.random.uniform(0, 1, num_samples)
+    # index i is drawn when pulse_cdf[i - 1] <= u < pulse_cdf[i], so with
+    # probability array[i]; zero weights are never drawn
+    indices = np.searchsorted(pulse_cdf, uniform_rand, side="right")
+    indices = np.minimum(indices, len(pulse_cdf) - 1)
+    return np.asarray(locations, dtype=float)[indices]
 
 
 def gauss_with_tail_locations(

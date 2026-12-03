@@ -109,6 +109,80 @@ class TestGaussWithTailLocations:
             create.gauss_with_tail_locations(0.1, 1024, 20, num_samples, back_end="joe")
 
 
+class TestArbitraryArrayCdf:
+    """
+    Sampling locations from an array of weights.
+    """
+
+    @staticmethod
+    def test_delta():
+        """
+        All the weight at one index: every draw lands there.
+        """
+        weights = np.array([0, 0, 0, 1, 0, 0, 0], dtype=float)
+        drawn = create.arbitrary_array_cdf(weights, np.arange(7), 10000)
+        np.testing.assert_array_equal(drawn, 3)
+
+    @staticmethod
+    def test_probabilities():
+        """
+        Each location is drawn in proportion to its weight, including the
+        first, and zero weights are never drawn.
+        """
+        np.random.seed(2026)
+        weights = np.array([0.2, 0.5, 0.0, 0.3])
+        num = 400000
+        drawn = create.arbitrary_array_cdf(weights, np.arange(4), num)
+        counts = np.bincount(drawn.astype(int), minlength=4) / num
+        np.testing.assert_allclose(counts, weights, atol=4 * np.sqrt(0.25 / num))
+        assert counts[2] == 0
+
+    @staticmethod
+    def test_locations_and_input():
+        """
+        Returns the given locations, and leaves the caller's array unchanged
+        when it shifts slightly negative weights.
+        """
+        weights = np.array([1.0, -1e-6, 3.0])
+        before = weights.copy()
+        drawn = create.arbitrary_array_cdf(weights, np.array([10, 20, 30]), 1000)
+        assert set(np.unique(drawn)) <= {10.0, 20.0, 30.0}
+        np.testing.assert_array_equal(weights, before)
+
+    @staticmethod
+    def test_gauss_pulse_sampling_unbiased():
+        """
+        A sampled GaussPulse has the centroid of its pdf in time and channel.
+        """
+        np.random.seed(7)
+        pulse = create.GaussPulse(
+            relative_intensities=1,
+            sigma_times=0.00256,
+            sigma_freqs=50,
+            center_freqs=1400.0,
+            pulse_thetas=0,
+            offsets=0,
+            dm=0,
+            tau=0,
+            chan_freqs=np.linspace(1919.0, 960.0, 64),
+            tsamp=0.000256,
+            spectral_index_alpha=0,
+            nscint=0,
+            phi=0,
+        )
+        num = 400000
+        sampled = pulse.sample_pulse(num).astype(float)[: pulse.pulse_width]
+        pdf = pulse.pulse_pdf
+
+        def centroid(array, axis):
+            profile = array.sum(axis=axis)
+            return (profile * np.arange(len(profile))).sum() / profile.sum()
+
+        # statistical error of the centroid is about sigma / sqrt(num) < 0.02
+        np.testing.assert_allclose(centroid(sampled, 1), centroid(pdf, 1), atol=0.02)
+        np.testing.assert_allclose(centroid(sampled, 0), centroid(pdf, 0), atol=0.02)
+
+
 class TestBuildPulse:
     """
     Test that the location arrays correctly build the pulse
