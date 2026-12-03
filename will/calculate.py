@@ -39,7 +39,12 @@ def std_min_func(sigma: float, mu: float, std: float) -> float:
     return std**2 - (np.exp(sigma**2) - 1) * np.exp(2 * mu + sigma**2)
 
 
-def log_normal_from_stats(median: float, std: float, size: int) -> np.ndarray:
+def log_normal_from_stats(
+    median: float,
+    std: float,
+    size: int,
+    rng: Union[np.random.Generator, int, None] = None,
+) -> np.ndarray:
     """
     Make a lognormal distribution that has has a given median
     and standard deviation.
@@ -48,6 +53,9 @@ def log_normal_from_stats(median: float, std: float, size: int) -> np.ndarray:
         median: median of resulting distribution.
 
         std: Standard deviation of returned samples.
+
+        rng: Random number generator: a numpy Generator, or a seed for one.
+             None (default) uses numpy's global random state, as before.
 
     Returns:
         `size` numbers from the sampled from lognormal distribution.
@@ -63,7 +71,7 @@ def log_normal_from_stats(median: float, std: float, size: int) -> np.ndarray:
         warnings.simplefilter("error")
         sigma = optimize.fsolve(std_min_func, sigma_guess, args=(mu, std))[0]
     logging.debug("mu=%.2f, sigma=%.2f", mu, sigma)
-    normal_random = np.random.normal(size=size)
+    normal_random = get_rng(rng).normal(size=size)
     return np.exp(mu + sigma * normal_random)
 
 
@@ -153,6 +161,26 @@ def sort_subarrays(
         is_even = j % 2 == 0
         quicksort(split, sort_ascend=is_even, sort_fraction=sort_fraction)
     return array
+
+
+def get_rng(
+    rng: Union[np.random.Generator, int, None] = None,
+) -> Union[np.random.Generator, "np.random"]:
+    """
+    The random number source for will's functions.
+
+    Args:
+        rng: A numpy Generator (returned as is), a seed for a new one, or None
+             for numpy's global random state (np.random), as will always used.
+
+    Returns:
+        An object with uniform() and normal(): a Generator, or np.random.
+    """
+    if rng is None:
+        return np.random
+    if isinstance(rng, np.random.Generator):
+        return rng
+    return np.random.default_rng(rng)
 
 
 def calculate_dm_widths(

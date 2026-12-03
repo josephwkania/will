@@ -154,6 +154,7 @@ def inject_distribution_into_file(  # noqa: max-complexity:30
     gulp: int = 2**16,
     out_fil: str = None,
     clip_powers: bool = True,
+    rng: Union[np.random.Generator, int, None] = None,
 ) -> Union[np.ndarray, None]:
     """
     Inject a pulse(s) into a file. From a given distributution.
@@ -173,6 +174,9 @@ def inject_distribution_into_file(  # noqa: max-complexity:30
 
         clip_powers: Clip powers instead of wrap (Optional).
 
+        rng: Random number generator: a numpy Generator, or a seed for
+             one (Optional). None uses numpy's global random state.
+
     Returns:
         None if out_fil, else dynamic spectra with injected pulse
     """
@@ -184,7 +188,8 @@ def inject_distribution_into_file(  # noqa: max-complexity:30
     else:
         dtype = yr_input.your_header.dtype
 
-    pulse = pulse_obj.sample_pulse(pulse_counts[0], dtype=dtype)
+    rng = np.random.default_rng(rng) if isinstance(rng, int) else rng
+    pulse = pulse_obj.sample_pulse(pulse_counts[0], dtype=dtype, rng=rng)
     nsamples, nchans = pulse.shape
 
     d_chan = yr_input.your_header.native_nchans
@@ -249,7 +254,9 @@ def inject_distribution_into_file(  # noqa: max-complexity:30
 
         while j <= start <= chunk_end:
             offset = np.around(start).astype(int) - j
-            pulse = pulse_obj.sample_pulse(pulse_counts[pulse_num], dtype=dtype)
+            pulse = pulse_obj.sample_pulse(
+                pulse_counts[pulse_num], dtype=dtype, rng=rng
+            )
             pulse_num += 1
             if chunk_end > start + nsamples:
                 # pulse fits into chunk

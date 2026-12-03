@@ -219,6 +219,7 @@ def uniform_locations(
     start: int,
     stop: int,
     num_locations: int,
+    rng: Union[np.random.Generator, int, None] = None,
 ) -> np.ndarray:
     """
     Locations based on uniform sampling.
@@ -230,13 +231,18 @@ def uniform_locations(
 
         num_locations: The number of locations to generate.
 
+        rng: Random number generator: a numpy Generator, or a seed for
+             one (Optional). None uses numpy's global random state.
+
     Returns:
         Location indices for one axis.
     """
     logging.debug("Creating %i uniform pulse locations", num_locations)
 
     # The 0.4 makes the rounds on the final sections
-    locations = np.random.uniform(start - 0.4, stop - 0.4, size=num_locations)
+    locations = calculate.get_rng(rng).uniform(
+        start - 0.4, stop - 0.4, size=num_locations
+    )
     np.around(locations, out=locations)
     np.clip(locations, start, stop - 1, out=locations)
     return locations.astype(int)
@@ -292,7 +298,9 @@ class pulse_with_tail_dist(stats.rv_continuous):
         return (1.0 / norm_const) * pulse_with_tail(times, tau=tau)
 
 
-def gauss_with_tail_cdf(times: np.ndarray, tau: float) -> np.ndarray:
+def gauss_with_tail_cdf(
+    times: np.ndarray, tau: float, rng: Union[np.random.Generator, int, None] = None
+) -> np.ndarray:
     """
     Calculate the time locations for a Gaussian pulse with exponential tail.
 
@@ -300,6 +308,9 @@ def gauss_with_tail_cdf(times: np.ndarray, tau: float) -> np.ndarray:
         times: Array with times to consider.
 
         tau: Pulse width.
+
+        rng: Random number generator: a numpy Generator, or a seed for
+             one (Optional). None uses numpy's global random state.
 
     Returns:
         Values sampled from pulse with tail distribution.
@@ -315,12 +326,15 @@ def gauss_with_tail_cdf(times: np.ndarray, tau: float) -> np.ndarray:
     cdf_interp = interpolate.interp1d(pulse_cdf, times)
 
     # need some epsilon b/c 0 in not interpolated
-    uniform_rand = np.random.uniform(0.001, 1, len(times))
+    uniform_rand = calculate.get_rng(rng).uniform(0.001, 1, len(times))
     return cdf_interp(uniform_rand)
 
 
 def arbitrary_array_cdf(
-    array: np.ndarray, locations: float, num_samples: int
+    array: np.ndarray,
+    locations: float,
+    num_samples: int,
+    rng: Union[np.random.Generator, int, None] = None,
 ) -> np.ndarray:
     """
     Draw locations with probabilities proportional to an array.
@@ -331,6 +345,9 @@ def arbitrary_array_cdf(
         locations: The location each weight belongs to.
 
         num_samples: Number of locations to draw.
+
+        rng: Random number generator: a numpy Generator, or a seed for
+             one (Optional). None uses numpy's global random state.
 
     Returns:
         num_samples locations; locations[i] is drawn with probability
@@ -366,7 +383,7 @@ def arbitrary_array_cdf(
 
     pulse_cdf = np.cumsum(array)
     pulse_cdf /= pulse_cdf[-1]
-    uniform_rand = np.random.uniform(0, 1, num_samples)
+    uniform_rand = calculate.get_rng(rng).uniform(0, 1, num_samples)
     # index i is drawn when pulse_cdf[i - 1] <= u < pulse_cdf[i], so with
     # probability array[i]; zero weights are never drawn
     indices = np.searchsorted(pulse_cdf, uniform_rand, side="right")
@@ -380,6 +397,7 @@ def gauss_with_tail_locations(
     tau: int,
     num_locations: int,
     back_end: str = "cdf",
+    rng: Union[np.random.Generator, int, None] = None,
 ) -> np.ndarray:
     """
     Locations based on Gaussian with an exponential tail.
@@ -399,6 +417,9 @@ def gauss_with_tail_locations(
                   cdf creates a CDF an linearly interpolates it. The latter is
                   much faster. (Optional)
 
+        rng: Random number generator: a numpy Generator, or a seed for
+             one (Optional). None uses numpy's global random state.
+
     Returns:
         Location indices for one axis.
 
@@ -413,14 +434,18 @@ def gauss_with_tail_locations(
     time_indices = np.linspace(start, stop, num_locations)
     back_end = back_end.casefold()
     if back_end == "cdf":
-        locations = gauss_with_tail_cdf(time_indices, tau=tau)
+        locations = gauss_with_tail_cdf(time_indices, tau=tau, rng=rng)
     elif back_end == "rvs":
         pulse_distribution = pulse_with_tail_dist(
             name="pulse_distribution", a=start, b=stop
         )
         norm_const = _normalize_pulse_with_tail(time_indices, tau=tau)
         locations = pulse_distribution.rvs(
-            tau=tau, norm_const=norm_const, size=num_locations
+            tau=tau,
+            norm_const=norm_const,
+            size=num_locations,
+            # scipy would seed a legacy RandomState from an int; use a Generator
+            random_state=None if rng is None else calculate.get_rng(rng),
         )
     else:
         raise NotImplementedError(f"{back_end} is not avaliable")
@@ -742,7 +767,11 @@ def _split_delays(
 
 
 def _sample_dispersed(
-    pulse_pdf: np.ndarray, whole_delays: np.ndarray, nsamp: int, dtype: type
+    pulse_pdf: np.ndarray,
+    whole_delays: np.ndarray,
+    nsamp: int,
+    dtype: type,
+    rng: Union[np.random.Generator, int, None] = None,
 ) -> np.ndarray:
     """
     Sample a 2D pulse pdf and delay each channel by whole samples.
@@ -757,12 +786,15 @@ def _sample_dispersed(
 
         dtype: Data type of the result.
 
+        rng: Random number generator: a numpy Generator, or a seed for
+             one (Optional). None uses numpy's global random state.
+
     Returns:
         Dispersed pulse, len(pulse_pdf) + max(whole_delays) samples long.
     """
     flat = pulse_pdf.ravel()
     locations = arbitrary_array_cdf(
-        flat, locations=np.arange(len(flat)), num_samples=nsamp
+        flat, locations=np.arange(len(flat)), num_samples=nsamp, rng=rng
     )
     locations = to_dtype(locations, dtype=int)
     locations = np.unravel_index(locations, pulse_pdf.shape)
@@ -965,7 +997,12 @@ class SimpleGaussPulse:
             )
         return time_profiles * self.pulse_freq_profile[None, :]
 
-    def sample_pulse(self, nsamp: int, dtype: type = np.uint32) -> np.ndarray:
+    def sample_pulse(
+        self,
+        nsamp: int,
+        dtype: type = np.uint32,
+        rng: Union[np.random.Generator, int, None] = None,
+    ) -> np.ndarray:
         """
         Sample the pulse with `nsamp` samples.
 
@@ -974,13 +1011,18 @@ class SimpleGaussPulse:
 
             dtype: Data type of the pulse (Optional).
 
+            rng: Random number generator: a numpy Generator, or a seed for
+                 one (Optional). None uses numpy's global random state.
+
         Returns:
             2D ndarray with the dispersed pulse. Each channel arrives at its
             exact dispersion delay after the highest frequency, to a fraction
             of a sample, in either channel order.
         """
         logging.debug("Calculating %i locations.", nsamp)
-        return _sample_dispersed(self.pulse_pdf, self.dispersion_shifts, nsamp, dtype)
+        return _sample_dispersed(
+            self.pulse_pdf, self.dispersion_shifts, nsamp, dtype, rng=rng
+        )
 
     def expected_pulse(self, energy: float = 1.0) -> np.ndarray:
         """
@@ -1063,7 +1105,12 @@ class TwoDimensionalPulse:
             time_profile=self.pulse_pdf.mean(axis=1), boxcar_widths=boxcar_widths
         )
 
-    def sample_pulse(self, nsamp: int, dtype: type = np.uint32) -> np.ndarray:
+    def sample_pulse(
+        self,
+        nsamp: int,
+        dtype: type = np.uint32,
+        rng: Union[np.random.Generator, int, None] = None,
+    ) -> np.ndarray:
         """
         Sample the pulse with `nsamp` samples.
 
@@ -1072,13 +1119,18 @@ class TwoDimensionalPulse:
 
             dtype: Data type of the pulse (Optional).
 
+            rng: Random number generator: a numpy Generator, or a seed for
+                 one (Optional). None uses numpy's global random state.
+
         Returns:
             2D ndarray with the dispersed pulse, each channel delayed by its
             dispersion delay after the highest frequency, rounded to a whole
             sample (see the class note).
         """
         logging.debug("Calculating %i locations.", nsamp)
-        return _sample_dispersed(self.pulse_pdf, self.dispersion_shifts, nsamp, dtype)
+        return _sample_dispersed(
+            self.pulse_pdf, self.dispersion_shifts, nsamp, dtype, rng=rng
+        )
 
     def expected_pulse(self, energy: float = 1.0) -> np.ndarray:
         """
@@ -1346,7 +1398,12 @@ class GaussPulse:
                 self.pulse_pdf, dm_smear_boxcars
             )
 
-    def sample_pulse(self, nsamp: int, dtype: type = np.uint32) -> np.ndarray:
+    def sample_pulse(
+        self,
+        nsamp: int,
+        dtype: type = np.uint32,
+        rng: Union[np.random.Generator, int, None] = None,
+    ) -> np.ndarray:
         """
         Sample the pulse with `nsamp` samples.
 
@@ -1355,13 +1412,18 @@ class GaussPulse:
 
             dtype: Data type of the pulse.
 
+            rng: Random number generator: a numpy Generator, or a seed for
+                 one (Optional). None uses numpy's global random state.
+
         Returns:
             2D ndarray with the dispersed pulse. Each channel arrives at its
             exact dispersion delay after the highest frequency, to a fraction
             of a sample, in either channel order.
         """
         logging.debug("Calculating %i locations.", nsamp)
-        return _sample_dispersed(self.pulse_pdf, self.dispersion_shifts, nsamp, dtype)
+        return _sample_dispersed(
+            self.pulse_pdf, self.dispersion_shifts, nsamp, dtype, rng=rng
+        )
 
     def expected_pulse(self, energy: float = 1.0) -> np.ndarray:
         """
@@ -1425,7 +1487,11 @@ def filter_weights(
 
 
 def dynamic_from_statistics(
-    medians: np.ndarray, stds: np.ndarray, dtype: np.dtype, nsamps: int = 2**16
+    medians: np.ndarray,
+    stds: np.ndarray,
+    dtype: np.dtype,
+    nsamps: int = 2**16,
+    rng: Union[np.random.Generator, int, None] = None,
 ) -> np.ndarray:
     """
     Make a dynamic spectra from statistics.
@@ -1439,11 +1505,14 @@ def dynamic_from_statistics(
 
         nsamps: Number of time samples (Optional).
 
+        rng: Random number generator: a numpy Generator, or a seed for
+             one (Optional). None uses numpy's global random state.
+
     Returns:
         2D array of randim numbers with the specified characteristics.
     """
     nchans = medians.shape[0]
-    clone = np.random.normal(size=nchans * nsamps)
+    clone = calculate.get_rng(rng).normal(size=nchans * nsamps)
     clone = clone.reshape(nsamps, nchans)
     clone *= stds
     clone += medians
@@ -1451,7 +1520,9 @@ def dynamic_from_statistics(
 
 
 def clone_spectra(
-    dynamic_spectra: np.ndarray, median_filter_length: int = 0
+    dynamic_spectra: np.ndarray,
+    median_filter_length: int = 0,
+    rng: Union[np.random.Generator, int, None] = None,
 ) -> np.ndarray:
     """
     Clone a section of dynamic spectra using Gaussian random numbers.
@@ -1461,6 +1532,9 @@ def clone_spectra(
 
         median_filter_lenght: Run the standard devaitions and medians
                               through a filter with this lenght (Optional).
+
+        rng: Random number generator: a numpy Generator, or a seed for
+             one (Optional). None uses numpy's global random state.
 
     Returns:
         Dynamic spectra that has simlar statstics as the given dynamic
@@ -1474,5 +1548,5 @@ def clone_spectra(
         stds = median_fitter(stds, chans_per_fit=median_filter_length)
         medians = median_fitter(medians, chans_per_fit=median_filter_length)
     return dynamic_from_statistics(
-        medians=medians, stds=stds, dtype=dtype, nsamps=nsamps
+        medians=medians, stds=stds, dtype=dtype, nsamps=nsamps, rng=rng
     )

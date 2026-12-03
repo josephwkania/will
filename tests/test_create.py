@@ -1010,3 +1010,69 @@ def test_expected_pulse(kind):
         arrival = _channel_centroids(expected)
         delays = arrival - arrival[np.argmax(chan_freqs)]
         np.testing.assert_allclose(delays, _exact_delays(chan_freqs), atol=1e-3)
+
+
+class TestRng:
+    """
+    The rng argument: a seed or Generator makes results reproducible without
+    touching numpy's global random state; None still uses that state.
+    """
+
+    def setup_class(self):
+        _, common = _dispersion_common(True, nchans=16)
+        self.pulse = create.GaussPulse(
+            relative_intensities=1,
+            sigma_times=2 * 256e-6,
+            sigma_freqs=300.0,
+            center_freqs=1440.0,
+            pulse_thetas=0,
+            offsets=0,
+            **common,
+        )
+
+    def test_sample_pulse(self):
+        """
+        Same seed, same pulse, whatever the global state; None follows the
+        global seed as before.
+        """
+        np.random.seed(1)
+        first = self.pulse.sample_pulse(5000, rng=42)
+        np.random.seed(2)
+        second = self.pulse.sample_pulse(5000, rng=np.random.default_rng(42))
+        np.testing.assert_array_equal(first, second)
+        assert not np.array_equal(first, self.pulse.sample_pulse(5000, rng=43))
+        np.random.seed(9)
+        legacy_a = self.pulse.sample_pulse(5000)
+        np.random.seed(9)
+        legacy_b = self.pulse.sample_pulse(5000, rng=None)
+        np.testing.assert_array_equal(legacy_a, legacy_b)
+
+    @staticmethod
+    def test_other_random_functions():
+        """
+        The location samplers and noise cloners take rng too.
+        """
+        calls = [
+            lambda rng: create.uniform_locations(0, 100, 50, rng=rng),
+            lambda rng: create.gauss_with_tail_locations(
+                0.1, 1024, 20, 50, back_end="cdf", rng=rng
+            ),
+            lambda rng: create.gauss_with_tail_locations(
+                0.1, 1024, 20, 20, back_end="rvs", rng=rng
+            ),
+            lambda rng: create.dynamic_from_statistics(
+                np.full(8, 20.0), np.full(8, 3.0), np.uint8, nsamps=64, rng=rng
+            ),
+            lambda rng: create.clone_spectra(
+                create.dynamic_from_statistics(
+                    np.full(8, 20.0), np.full(8, 3.0), np.uint8, nsamps=64, rng=0
+                ),
+                rng=rng,
+            ),
+            lambda rng: calculate.log_normal_from_stats(5e5, 5e4, 20, rng=rng),
+        ]
+        for call in calls:
+            np.random.seed(1)
+            first = call(7)
+            np.random.seed(2)
+            np.testing.assert_array_equal(first, call(np.random.default_rng(7)))
