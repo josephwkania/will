@@ -159,16 +159,103 @@ def test_scintillation():
 
 def test_scatter_profile():
     """
-    Scatter profile should be 1 at the top frequency.
+    One unit-area exponential kernel per channel, with a scattering time that
+    scales as frequency**-4.
     """
     nchans = 10
+    tau = 4.0
     chans = np.linspace(960, 1400, nchans)
     ref = chans[len(chans) // 2]
-    scatter = create.scatter_profile(chans, ref, 1)
+    kernels = create.scatter_profile(chans, ref, tau)
+    tau_nu = tau * (chans / ref) ** -4
 
-    assert scatter[0] == 1
-    np.testing.assert_almost_equal(scatter[-1], 0, decimal=3)
-    assert scatter.size == nchans
+    assert kernels.shape == (int(np.ceil(8 * tau_nu.max())) + 1, nchans)
+    np.testing.assert_allclose(kernels.sum(axis=0), 1)
+    # after the first sample each kernel falls by exp(-1 / tau_nu) per sample
+    np.testing.assert_allclose(-1 / np.log(kernels[2] / kernels[1]), tau_nu)
+    np.testing.assert_allclose(-1 / np.log(kernels[6] / kernels[5]), tau_nu)
+    # the tail starts at t = 0, the centre of sample 0, which holds half a sample of it
+    np.testing.assert_allclose(
+        kernels[0],
+        (1 - np.exp(-0.5 / tau_nu)) / (1 - np.exp(-(len(kernels) - 0.5) / tau_nu)),
+    )
+
+
+def test_scatter_profile_short_tau():
+    """
+    A scattering time much shorter than a sample leaves the pulse in place,
+    and tau=0 gives a delta function.
+    """
+    chans = np.linspace(1400, 960, 8)
+    short = create.scatter_profile(chans, chans[4], 1e-3)
+    np.testing.assert_allclose(short[0], 1)
+    none = create.scatter_profile(chans, chans[4], 0)
+    assert none.shape == (1, chans.size)
+    np.testing.assert_allclose(none, 1)
+
+
+@pytest.mark.parametrize("descending", [True, False])
+def test_gauss_pulse_scattering_per_channel(descending):
+    """
+    GaussPulse delays each channel by its own scattering time,
+    tau * (f / f_mid)**-4, and keeps each channel's energy.
+    """
+    nchans = 64
+    tau = 6.0
+    chan_freqs = np.linspace(1919.0, 960.0, nchans)
+    if not descending:
+        chan_freqs = chan_freqs[::-1].copy()
+    common = {
+        "relative_intensities": 1,
+        "sigma_times": 0.000512,
+        "sigma_freqs": 1e5,  # flat spectrum
+        "center_freqs": 1400.0,
+        "pulse_thetas": 0,
+        "offsets": 0,
+        "dm": 0,
+        "chan_freqs": chan_freqs,
+        "tsamp": 0.000256,
+        "spectral_index_alpha": 0,
+        "nscint": 0,
+        "phi": 0,
+    }
+    scattered = create.GaussPulse(tau=tau, **common).pulse_pdf
+    plain = create.GaussPulse(tau=0, **common).pulse_pdf
+    times = np.arange(scattered.shape[0])[:, None]
+
+    def centroid(pdf):
+        return (pdf * times[: len(pdf)]).sum(axis=0) / pdf.sum(axis=0)
+
+    tau_nu = tau * (chan_freqs / chan_freqs[nchans // 2]) ** -4
+    delay = centroid(scattered) - centroid(plain)
+    np.testing.assert_allclose(delay, tau_nu, rtol=0.02, atol=0.05)
+    energy_ratio = scattered.sum(axis=0) / plain.sum(axis=0)
+    np.testing.assert_allclose(energy_ratio, energy_ratio.mean(), rtol=1e-3)
+
+
+def test_simple_pulse_scattering():
+    """
+    SimpleGaussPulse gets one exponential tail with the given scattering time.
+    """
+    common = {
+        "sigma_time": 0.000512,
+        "sigma_freq": 100,
+        "center_freq": 1400,
+        "dm": 0,
+        "chan_freqs": np.linspace(1919.0, 960.0, 64),
+        "tsamp": 0.000256,
+        "spectral_index_alpha": 0,
+        "nscint": 0,
+        "phi": 0,
+    }
+    tau = 10.0
+    scattered = create.SimpleGaussPulse(tau=tau, **common).pulse_time_profile
+    plain = create.SimpleGaussPulse(tau=0, **common).pulse_time_profile
+
+    def centroid(profile):
+        return (profile * np.arange(len(profile))).sum() / profile.sum()
+
+    np.testing.assert_allclose(centroid(scattered) - centroid(plain), tau, rtol=0.02)
 
 
 class TestOptimalBoxcarWidth:

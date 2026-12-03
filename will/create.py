@@ -417,31 +417,72 @@ def scintillation(
     return envelope
 
 
-def scatter_profile(
+def scattering_times(
     chan_freqs: np.ndarray, ref_freq: float, tau: float = 1.0
 ) -> np.ndarray:
     """
-    Create exponential scattering profile.
+    Scattering time of each channel, tau * (chan_freqs / ref_freq)**-4.
 
     Args:
-        freq: Frequencies array.
+        chan_freqs: Channel frequencies [MHz].
 
-        ref_freq: Reference Frequency.
+        ref_freq: Frequency at which the scattering time is tau [MHz].
 
-        tau: Scattering parameter (Optional).
+        tau: Scattering time at ref_freq [samples] (Optional).
+
+    Returns:
+        Scattering time of each channel [samples].
+    """
+    return tau * (np.asarray(chan_freqs, dtype=float) / ref_freq) ** -4.0
+
+
+def scatter_profile(
+    chan_freqs: np.ndarray,
+    ref_freq: float,
+    tau: float = 1.0,
+    num_times: Union[int, None] = None,
+) -> np.ndarray:
+    """
+    Exponential scattering kernels, one per channel.
+
+    The scattering time scales as frequency**-4: channel i has the kernel
+    exp(-t / tau_i) / tau_i with tau_i = tau * (chan_freqs[i] / ref_freq)**-4,
+    starting at t = 0. Each kernel is integrated over the time samples
+    (sample n covers n - 1/2 to n + 1/2), so it stays correct when tau_i is
+    shorter than a sample, and has unit area, so scattering keeps each
+    channel's energy.
+
+    Args:
+        chan_freqs: Channel frequencies [MHz].
+
+        ref_freq: Frequency at which the scattering time is tau [MHz].
+
+        tau: Scattering time at ref_freq [samples] (Optional).
+
+        num_times: Length of the kernels [samples] (Optional). Default:
+                   long enough for 8 scattering times of the most scattered
+                   channel. A kernel cut short is renormalised to unit area.
 
     Return:
-        Exponential scattering profile.
+        Kernels with shape (num_times, len(chan_freqs)).
 
     Notes:
-        Bases on
+        Replaces a version based on
         https://github.com/liamconnor/injectfrb/blob/a4dd5f22438ba7bdfaa2eb792eb54736cde53fed/injectfrb/simulate_frb.py#L111
+        that mixed the channel and time axes, so every channel got the same tail.
     """
-    num_times = len(chan_freqs)
-    tau_nu = tau * (chan_freqs / ref_freq) ** -4.0
-    times = np.linspace(0.0, num_times // 2, num_times)
-    prof = (1 / tau_nu) * np.exp(-times / tau_nu)
-    return prof / prof.max()
+    tau_nu = scattering_times(np.atleast_1d(chan_freqs), ref_freq, tau)
+    if num_times is None:
+        num_times = int(np.ceil(8 * max(tau_nu.max(), 0))) + 1
+    if tau <= 0:
+        kernels = np.zeros((num_times, tau_nu.size))
+        kernels[0] = 1
+        return kernels
+    edges = np.arange(num_times)[:, None]
+    upper = np.exp(-np.clip(edges - 0.5, 0, None) / tau_nu)
+    lower = np.exp(-(edges + 0.5) / tau_nu)
+    kernels = upper - lower
+    return kernels / kernels.sum(axis=0)
 
 
 def apply_scatter_profile(
@@ -452,30 +493,36 @@ def apply_scatter_profile(
     axis: Union[None, int] = None,
 ) -> np.ndarray:
     """
-    Create exponential scattering profile.
+    Scatter a pulse with an exponential tail.
 
     Args:
-        freq: Frequencies array.
+        time_profile: 1D time profile (axis=None), or 2D pulse with time
+                      along axis 0 and one column per channel (axis=0).
 
-        ref_freq: Reference Frequency.
+        chan_freqs: Channel frequencies [MHz].
 
-        tau: Scattering parameter (Optional).
+        ref_freq: Frequency at which the scattering time is tau [MHz].
 
-        axis: Axis to perform convolution (Optional).
+        tau: Scattering time at ref_freq [samples] (Optional).
+
+        axis: None for a 1D profile, scattered with the tail at ref_freq;
+              0 for a 2D pulse, each channel scattered with its own tail,
+              tau * (chan_freqs / ref_freq)**-4 (Optional).
 
     Return:
-        Exponential scattering profile.
+        Scattered pulse, scaled to a maximum of one.
     """
+    num_times = len(time_profile)
     if axis is None:
-        scatter = scatter_profile(chan_freqs, ref_freq, tau)
+        kernel = scatter_profile(np.array([ref_freq]), ref_freq, tau, num_times)[:, 0]
     elif axis == 0:
-        scatter = scatter_profile(chan_freqs, ref_freq, tau)[:, None]
+        kernel = scatter_profile(chan_freqs, ref_freq, tau, num_times)
     else:
         raise NotImplementedError(f"{axis=} is not implemented!")
 
-    scattered = signal.fftconvolve(time_profile, scatter, "full", axes=axis)[
-        : len(time_profile)
-    ]
+    scattered = signal.fftconvolve(time_profile, kernel, "full", axes=0)[:num_times]
+    # FFT round-off can leave tiny negative values where the pulse is zero
+    scattered = np.clip(scattered, 0, None)
     return scattered / scattered.max()
 
 
@@ -534,7 +581,10 @@ class SimpleGaussPulse:
 
         dm: Dispersion Measure [pc/cm^3].
 
-        tau: Scatter.
+        tau: Scattering time [samples]. Time and frequency are independent
+             in this class, so every channel gets the same exponential tail,
+             the one at the middle channel's frequency. Use GaussPulse for a
+             tail that grows as frequency**-4.
 
         sigma_freq: Frequency Sigma [MHz].
 
@@ -806,7 +856,9 @@ class GaussPulse:
 
         dm: Dispersion Measure [pc/cm^3].
 
-        tau: Scatter parameter.
+        tau: Scattering time [samples] at the frequency of the middle
+             channel, chan_freqs[len(chan_freqs) // 2]. Each channel gets an
+             exponential tail with tau * (frequency / that frequency)**-4.
 
         tsamp: Sampling time of dynamic spectra in second.
 
@@ -920,6 +972,12 @@ class GaussPulse:
         else:
             max_dm_boxcar = 0
 
+        ref_freq = self.chan_freqs[len(self.chan_freqs) // 2]
+        tau_max = (
+            scattering_times(self.chan_freqs, ref_freq, self.tau).max()
+            if self.tau > 0
+            else 0
+        )
         sigmas_time_samples = np.around(self.sigma_times / self.tsamp)
         self.offsets = np.around(self.offsets / self.tsamp)
         gauss_widths = 8 * sigmas_time_samples
@@ -927,7 +985,7 @@ class GaussPulse:
             gauss_widths[0]
             + gauss_widths[-1]
             + self.offsets.sum()
-            + np.around(8 * self.tau)
+            + np.around(8 * tau_max)
             + 3 * (np.sin(self.pulse_thetas) * sigmas_freq_samples).argmax()
             + max_dm_boxcar,
         )
@@ -951,7 +1009,7 @@ class GaussPulse:
             self.pulse_pdf = apply_scatter_profile(
                 self.pulse_pdf,
                 chan_freqs=self.chan_freqs,
-                ref_freq=self.chan_freqs[len(self.chan_freqs) // 2],
+                ref_freq=ref_freq,
                 tau=self.tau,
                 axis=0,
             )
