@@ -606,3 +606,65 @@ class TestRescalePulse:
         assert time_samples == -(-self.simple_pulse_sampled.shape[0] // time_factor)
         assert time_freqs == -(-self.simple_pulse_sampled.shape[1] // freq_factor)
         assert self.pulse_energy == folded.sum()
+
+
+@pytest.mark.parametrize("descending", [True, False])
+def test_dispersion_delays_samples(descending):
+    """
+    Exact delays from the highest frequency, in samples, for either channel
+    order.
+    """
+    chan_freqs = np.linspace(1919.0, 960.0, 64)
+    if not descending:
+        chan_freqs = chan_freqs[::-1].copy()
+    tsamp = 256e-6
+    delays = calculate.dispersion_delays_samples(300.0, chan_freqs, tsamp)
+    expected = 4148.808 * 300.0 * (chan_freqs**-2 - 1919.0**-2) / tsamp
+    np.testing.assert_allclose(delays, expected, rtol=1e-12)
+    assert delays[np.argmax(chan_freqs)] == 0
+    assert np.all(delays >= 0)
+
+
+class TestShiftChannels:
+    """
+    Whole-sample channel shifts.
+    """
+
+    @staticmethod
+    def test_matches_jess_for_whole_delays():
+        """
+        With rounded delays and descending channels, shift_channels gives what
+        will used to get from jess.dispersion.dedisperse(dm=-dm) on a padded
+        array.
+        """
+        from jess.dispersion import dedisperse, delay_lost
+
+        chan_freqs = np.linspace(1919.0, 960.0, 32)
+        tsamp, dm = 256e-6, 150.0
+        rng = np.random.default_rng(3)
+        pulse = rng.integers(0, 5, size=(20, 32)).astype(np.uint32)
+        pad = delay_lost(dm=dm, chan_freqs=chan_freqs, tsamp=tsamp)
+        padded = np.zeros((20 + pad, 32), dtype=np.uint32)
+        padded[:20] = pulse
+        old = dedisperse(padded, dm=-dm, tsamp=tsamp, chan_freqs=chan_freqs)
+        shifts = np.round(calculate.dispersion_delays_samples(dm, chan_freqs, tsamp))
+        new = calculate.shift_channels(pulse, shifts)
+        np.testing.assert_array_equal(new, old[: len(new)])
+        assert old[len(new) :].sum() == 0
+
+    @staticmethod
+    def test_no_wrap_and_errors():
+        """
+        Nothing wraps around; negative or fractional shifts are refused.
+        """
+        pulse = np.ones((4, 3))
+        shifted = calculate.shift_channels(pulse, np.array([0, 2, 5]))
+        assert shifted.shape == (9, 3)
+        np.testing.assert_array_equal(shifted[:, 2], [0] * 5 + [1] * 4)
+        np.testing.assert_array_equal(shifted.sum(axis=0), [4, 4, 4])
+        with pytest.raises(ValueError):
+            calculate.shift_channels(pulse, np.array([0, -1, 2]))
+        with pytest.raises(ValueError):
+            calculate.shift_channels(pulse, np.array([0, 1.5, 2]))
+        with pytest.raises(ValueError):
+            calculate.shift_channels(pulse, np.array([0, 1]))

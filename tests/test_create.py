@@ -9,7 +9,7 @@ Test Pulse creation routines.
 import numpy as np
 import pytest
 
-from will import create
+from will import calculate, create
 
 
 def test_gaussian():
@@ -821,3 +821,108 @@ def test_non_positive_width():
             nscint=0,
             phi=0,
         )
+
+
+def _dispersion_common(descending, nchans=64):
+    """
+    Shared arguments for the dispersion tests: a flat-spectrum pulse at
+    DM 300 on a GREENBURST-like band.
+    """
+    chan_freqs = np.linspace(1919.0, 960.0, nchans)
+    if not descending:
+        chan_freqs = chan_freqs[::-1].copy()
+    return chan_freqs, {
+        "dm": 300.0,
+        "tau": 0,
+        "chan_freqs": chan_freqs,
+        "tsamp": 256e-6,
+        "spectral_index_alpha": 0,
+        "nscint": 0,
+        "phi": 0,
+    }
+
+
+def _channel_centroids(pulse):
+    times = np.arange(pulse.shape[0])[:, None]
+    return (pulse * times).sum(axis=0) / pulse.sum(axis=0)
+
+
+def _exact_delays(chan_freqs):
+    return 4148.808 * 300.0 * (chan_freqs**-2 - chan_freqs.max() ** -2) / 256e-6
+
+
+@pytest.mark.parametrize("descending", [True, False])
+@pytest.mark.parametrize("theta", [0.0, 0.01])
+def test_gauss_pulse_exact_dispersion(descending, theta):
+    """
+    GaussPulse puts each channel at its exact delay after the highest
+    frequency, to a fraction of a sample, in either channel order and for a
+    tilted component: the pdf with its fractional delays, shifted by whole
+    samples, arrives where the undispersed pulse does plus the exact delay.
+    """
+    chan_freqs, common = _dispersion_common(descending)
+    shape = {
+        "relative_intensities": 1,
+        "sigma_times": 2 * 256e-6,
+        "sigma_freqs": 1e4,
+        "center_freqs": 1440.0,
+        "pulse_thetas": theta,
+        "offsets": 0,
+    }
+    pulse = create.GaussPulse(**shape, **common)
+    plain = create.GaussPulse(**shape, **dict(common, dm=0.0))
+    dispersed = calculate.shift_channels(pulse.pulse_pdf, pulse.dispersion_shifts)
+    delay = _channel_centroids(dispersed) - _channel_centroids(plain.pulse_pdf)
+    np.testing.assert_allclose(delay, _exact_delays(chan_freqs), atol=1e-3)
+
+
+@pytest.mark.parametrize("descending", [True, False])
+def test_sampled_pulse_exact_dispersion(descending):
+    """
+    Sampled pulses arrive at the exact delays too, within photon noise (before,
+    each channel was off by its delay's rounding error, up to half a sample,
+    and ascending channels were dispersed the wrong way).
+    """
+    chan_freqs, common = _dispersion_common(descending)
+    exact = _exact_delays(chan_freqs)
+    top = np.argmax(chan_freqs)
+    np.random.seed(11)
+    for pulse in (
+        create.GaussPulse(
+            relative_intensities=1,
+            sigma_times=3 * 256e-6,
+            sigma_freqs=1e4,
+            center_freqs=1440.0,
+            pulse_thetas=0,
+            offsets=0,
+            **common,
+        ),
+        create.SimpleGaussPulse(
+            sigma_time=3 * 256e-6, sigma_freq=1e4, center_freq=1440.0, **common
+        ),
+    ):
+        sampled = pulse.sample_pulse(2_000_000).astype(float)
+        arrival = _channel_centroids(sampled)
+        residual = (arrival - arrival[top]) - exact
+        # photon noise on each channel's centroid: about 3 / sqrt(31000) = 0.02
+        assert np.abs(residual).max() < 0.1
+        rounding = np.round(exact) - exact
+        assert abs(np.corrcoef(residual, rounding)[0, 1]) < 0.5
+
+
+@pytest.mark.parametrize("descending", [True, False])
+def test_two_dimensional_pulse_whole_sample_dispersion(descending):
+    """
+    TwoDimensionalPulse delays each channel by its delay rounded to a whole
+    sample, later at lower frequencies in either channel order.
+    """
+    chan_freqs, common = _dispersion_common(descending, nchans=32)
+    pdf = np.zeros((10, 32))
+    pdf[3] = 1.0
+    pulse = create.TwoDimensionalPulse(
+        pulse_pdf=pdf, chan_freqs=chan_freqs, tsamp=256e-6, dm=300.0
+    )
+    np.random.seed(5)
+    sampled = pulse.sample_pulse(50000)
+    first = np.array([np.flatnonzero(sampled[:, i])[0] for i in range(32)])
+    np.testing.assert_array_equal(first - 3, np.round(_exact_delays(chan_freqs)))

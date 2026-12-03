@@ -10,7 +10,6 @@ from typing import Callable, Sequence, Tuple, Union
 
 import numpy as np
 from jess.calculators import median_abs_deviation_med, to_dtype
-from jess.dispersion import dedisperse, delay_lost
 from jess.fitters import median_fitter
 from scipy import integrate, interpolate, ndimage, signal, special, stats
 
@@ -669,6 +668,62 @@ def optimal_boxcar_width(
     return boxcar_widths[max_idx]
 
 
+def _split_delays(
+    dm: float, chan_freqs: np.ndarray, tsamp: float, exact: bool = True
+) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    Split each channel's dispersion delay into whole samples and a fraction.
+
+    Args:
+        dm: Dispersion Measure [pc/cm^3].
+
+        chan_freqs: Channel frequencies [MHz], in either order.
+
+        tsamp: Sampling time [second].
+
+        exact: If True, whole = floor(delay) and the fraction (0 to 1 sample)
+               is left for the pulse profile to carry. If False, the delays
+               are rounded to whole samples and the fractions are zero.
+
+    Returns:
+        Whole-sample delays (int), fractions [samples], both per channel and
+        measured from the highest frequency.
+    """
+    delays = calculate.dispersion_delays_samples(dm, chan_freqs, tsamp)
+    whole = np.floor(delays) if exact else np.round(delays)
+    fractions = delays - whole if exact else np.zeros_like(delays)
+    return whole.astype(np.int64), fractions
+
+
+def _sample_dispersed(
+    pulse_pdf: np.ndarray, whole_delays: np.ndarray, nsamp: int, dtype: type
+) -> np.ndarray:
+    """
+    Sample a 2D pulse pdf and delay each channel by whole samples.
+
+    Args:
+        pulse_pdf: Pulse pdf with time along axis 0, one column per channel,
+                   including any fractional-sample delays.
+
+        whole_delays: Whole-sample delay of each channel.
+
+        nsamp: Number of counts to draw.
+
+        dtype: Data type of the result.
+
+    Returns:
+        Dispersed pulse, len(pulse_pdf) + max(whole_delays) samples long.
+    """
+    flat = pulse_pdf.ravel()
+    locations = arbitrary_array_cdf(
+        flat, locations=np.arange(len(flat)), num_samples=nsamp
+    )
+    locations = to_dtype(locations, dtype=int)
+    locations = np.unravel_index(locations, pulse_pdf.shape)
+    pulse_array = build_pulse(pulse_pdf.shape[0], pulse_pdf.shape[1], locations)
+    return calculate.shift_channels(pulse_array, whole_delays, dtype=dtype)
+
+
 @dataclass
 class SimpleGaussPulse:
     """
@@ -763,8 +818,18 @@ class SimpleGaussPulse:
         # the profiles are averaged over each sample instead
         sigma_time_samples = self.sigma_time / self.tsamp
         _check_widths(sigma_time_samples)
+        self._sigma_time_samples = sigma_time_samples
+        # each channel's dispersion delay: whole samples, applied when sampling,
+        # and the fraction of a sample, carried by the pulse profile
+        self.dispersion_shifts, self.dispersion_fractions = _split_delays(
+            self.dm, self.chan_freqs, self.tsamp
+        )
         self.gauss_width = int(np.ceil(8 * sigma_time_samples)) + 1
-        self.pulse_width = int(self.gauss_width + np.ceil(8 * max(self.tau, 0)))
+        self.pulse_width = int(
+            self.gauss_width
+            + np.ceil(8 * max(self.tau, 0))
+            + (1 if np.any(self.dispersion_fractions > 0) else 0)
+        )
         self.time_indices = np.arange(0, self.pulse_width)
         self.pulse_time_profile = gaussian_sample_average(
             self.time_indices, mu=4 * sigma_time_samples, sig=sigma_time_samples
@@ -804,6 +869,34 @@ class SimpleGaussPulse:
         if self.bandpass is not None:
             self.pulse_freq_profile *= self.bandpass
 
+    @property
+    def pulse_pdf(self) -> np.ndarray:
+        """
+        The pulse before whole-sample dispersion shifts: time along axis 0,
+        one column per channel.
+
+        It is the time profile times the frequency profile, except that each
+        channel's time profile is delayed by the fraction of a sample in its
+        dispersion delay, so the sampled pulse arrives at the exact delay.
+        """
+        times = self.time_indices[:, None].astype(float)
+        time_profiles = gaussian_sample_average(
+            times,
+            mu=4 * self._sigma_time_samples + self.dispersion_fractions[None, :],
+            sig=self._sigma_time_samples,
+        )
+        if self.tau > 0:
+            # one tail for every channel: the one at the middle channel
+            ref_freq = self.chan_freqs[len(self.chan_freqs) // 2]
+            time_profiles = apply_scatter_profile(
+                time_profiles,
+                chan_freqs=np.full(self.nchans, ref_freq),
+                ref_freq=ref_freq,
+                tau=self.tau,
+                axis=0,
+            )
+        return time_profiles * self.pulse_freq_profile[None, :]
+
     def sample_pulse(self, nsamp: int, dtype: type = np.uint32) -> np.ndarray:
         """
         Sample the pulse with `nsamp` samples.
@@ -814,32 +907,12 @@ class SimpleGaussPulse:
             dtype: Data type of the pulse (Optional).
 
         Returns:
-            2D ndarray with disperesed pulse.
+            2D ndarray with the dispersed pulse. Each channel arrives at its
+            exact dispersion delay after the highest frequency, to a fraction
+            of a sample, in either channel order.
         """
-
         logging.debug("Calculating %i locations.", nsamp)
-        time_locations = arbitrary_array_cdf(
-            self.pulse_time_profile, locations=self.time_indices, num_samples=nsamp
-        )
-        time_locations = to_dtype(time_locations, int)
-
-        freq_locations = arbitrary_array_cdf(
-            self.pulse_freq_profile, locations=self.chan_indices, num_samples=nsamp
-        )
-        freq_locations = to_dtype(freq_locations, dtype=int)
-
-        pulse_array = build_pulse(
-            self.pulse_width, self.nchans, (time_locations, freq_locations)
-        )
-
-        delay = delay_lost(dm=self.dm, chan_freqs=self.chan_freqs, tsamp=self.tsamp)
-        pulse_array_pad = np.zeros((self.pulse_width + delay, self.nchans), dtype=dtype)
-        pulse_array_pad[: self.pulse_width] = pulse_array
-        pulse_dispersed = dedisperse(
-            pulse_array_pad, dm=-self.dm, tsamp=self.tsamp, chan_freqs=self.chan_freqs
-        )
-
-        return pulse_dispersed
+        return _sample_dispersed(self.pulse_pdf, self.dispersion_shifts, nsamp, dtype)
 
 
 @dataclass
@@ -856,6 +929,13 @@ class TwoDimensionalPulse:
         tsamp: sampling time of dynamic spectra [second].
 
         dm: Dispersion Measure [pc/cm^3].
+
+    Note:
+        Dispersion delays are rounded to whole samples here: the pdf is given
+        on the sample grid, and moving it by a fraction of a sample would
+        smooth it (linear interpolation adds up to 1/4 sample**2 of variance)
+        or ring (Fourier shifts). SimpleGaussPulse and GaussPulse build their
+        profiles analytically and place each channel at its exact delay.
     """
 
     pulse_pdf: np.ndarray
@@ -866,6 +946,9 @@ class TwoDimensionalPulse:
     def __post_init__(self):
         self.pulse_width = len(self.pulse_pdf)
         self.nchans = self.chan_freqs.size
+        self.dispersion_shifts, self.dispersion_fractions = _split_delays(
+            self.dm, self.chan_freqs, self.tsamp, exact=False
+        )
 
     @property
     def pulse_center(self) -> int:
@@ -906,29 +989,12 @@ class TwoDimensionalPulse:
             dtype: Data type of the pulse (Optional).
 
         Returns:
-            2D ndarray with disperesed pulse.
+            2D ndarray with the dispersed pulse, each channel delayed by its
+            dispersion delay after the highest frequency, rounded to a whole
+            sample (see the class note).
         """
         logging.debug("Calculating %i locations.", nsamp)
-
-        pulse_pdf_flat = self.pulse_pdf.flatten()
-        locations = arbitrary_array_cdf(
-            pulse_pdf_flat,
-            locations=np.arange(0, len(pulse_pdf_flat)),
-            num_samples=nsamp,
-        )
-        locations = to_dtype(locations, dtype=int)
-        locations = np.unravel_index(locations, self.pulse_pdf.shape)
-
-        pulse_array = build_pulse(self.pulse_width, self.nchans, locations)
-
-        delay = delay_lost(dm=self.dm, chan_freqs=self.chan_freqs, tsamp=self.tsamp)
-        pulse_array_pad = np.zeros((self.pulse_width + delay, self.nchans), dtype=dtype)
-        pulse_array_pad[: self.pulse_width] = pulse_array
-        pulse_dispersed = dedisperse(
-            pulse_array_pad, dm=-self.dm, tsamp=self.tsamp, chan_freqs=self.chan_freqs
-        )
-
-        return pulse_dispersed
+        return _sample_dispersed(self.pulse_pdf, self.dispersion_shifts, nsamp, dtype)
 
 
 @dataclass
@@ -1083,6 +1149,11 @@ class GaussPulse:
         sigmas_time_samples = self.sigma_times / self.tsamp
         _check_widths(sigmas_time_samples, sigmas_freq_samples)
         self.offsets = self.offsets / self.tsamp
+        # each channel's dispersion delay: whole samples, applied when sampling,
+        # and the fraction of a sample, carried by the pulse profile
+        self.dispersion_shifts, self.dispersion_fractions = _split_delays(
+            self.dm, self.chan_freqs, self.tsamp
+        )
         gauss_widths = 8 * sigmas_time_samples
         self.pulse_width = (
             int(
@@ -1096,6 +1167,7 @@ class GaussPulse:
                 )
             )
             + 1
+            + (1 if np.any(self.dispersion_fractions > 0) else 0)
         )
         time_indices = np.arange(0, self.pulse_width)
         chan_indices, time_indices = np.meshgrid(chan_indices, time_indices)
@@ -1109,7 +1181,9 @@ class GaussPulse:
                 x=chan_indices,
                 y=time_indices,
                 x_mu=freq_center_indices[j],
-                y_mu=self.offsets[j] + gauss_widths[0] / 2,
+                y_mu=self.offsets[j]
+                + gauss_widths[0] / 2
+                + self.dispersion_fractions[None, :],
                 x_sig=sigmas_freq_samples[j],
                 y_sig=sigmas_time_samples[j],
                 theta=self.pulse_thetas[j],
@@ -1160,29 +1234,12 @@ class GaussPulse:
             dtype: Data type of the pulse.
 
         Returns:
-            2D ndarray with disperesed pulse.
+            2D ndarray with the dispersed pulse. Each channel arrives at its
+            exact dispersion delay after the highest frequency, to a fraction
+            of a sample, in either channel order.
         """
         logging.debug("Calculating %i locations.", nsamp)
-
-        pulse_pdf_flat = self.pulse_pdf.flatten()
-        locations = arbitrary_array_cdf(
-            pulse_pdf_flat,
-            locations=np.arange(0, len(pulse_pdf_flat)),
-            num_samples=nsamp,
-        )
-        locations = to_dtype(locations, dtype=int)
-        locations = np.unravel_index(locations, self.pulse_pdf.shape)
-
-        pulse_array = build_pulse(self.pulse_width, self.nchans, locations)
-
-        delay = delay_lost(dm=self.dm, chan_freqs=self.chan_freqs, tsamp=self.tsamp)
-        pulse_array_pad = np.zeros((self.pulse_width + delay, self.nchans), dtype=dtype)
-        pulse_array_pad[: self.pulse_width] = pulse_array
-        pulse_dispersed = dedisperse(
-            pulse_array_pad, dm=-self.dm, tsamp=self.tsamp, chan_freqs=self.chan_freqs
-        )
-
-        return pulse_dispersed
+        return _sample_dispersed(self.pulse_pdf, self.dispersion_shifts, nsamp, dtype)
 
 
 def filter_weights(

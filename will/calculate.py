@@ -176,6 +176,63 @@ def calculate_dm_widths(
     return 8.3 / 10e6 * dm * channel_width * (1000 / chan_freqs) ** 3
 
 
+def dispersion_delays_samples(
+    dm: float, chan_freqs: np.ndarray, tsamp: float
+) -> np.ndarray:
+    """
+    Exact dispersion delay of each channel after the highest frequency.
+
+    Not rounded, unlike jess.dispersion.dedisperse, which shifts by whole
+    samples, and measured from the highest frequency whatever the channel
+    order (jess measures from chan_freqs[0]).
+
+    Args:
+        dm: Dispersion Measure [pc/cm^3].
+
+        chan_freqs: Channel frequencies [MHz], in either order.
+
+        tsamp: Sampling time [second].
+
+    Returns:
+        Delay of each channel [samples], zero at the highest frequency.
+    """
+    freqs = np.asarray(chan_freqs, dtype=float)
+    # same constant as jess.dispersion (4148808 / 1000 s MHz^2 cm^3 / pc)
+    return 4148808.0 / 1000 * dm * (freqs**-2 - freqs.max() ** -2) / tsamp
+
+
+def shift_channels(
+    array: np.ndarray, shifts: np.ndarray, dtype: Union[type, None] = None
+) -> np.ndarray:
+    """
+    Delay each channel by a whole number of samples, padding with zeros.
+
+    Args:
+        array: Pulse with time along axis 0 and one column per channel.
+
+        shifts: Non-negative whole-sample delay of each channel.
+
+        dtype: Data type of the result (Optional, default that of array).
+
+    Returns:
+        Array len(array) + max(shifts) samples long, channel i starting
+        shifts[i] samples later. Nothing wraps around.
+    """
+    shifts = np.asarray(shifts)
+    if shifts.size != array.shape[1]:
+        raise ValueError(f"{shifts.size} shifts for {array.shape[1]} channels")
+    if np.any(shifts < 0) or np.any(shifts != np.round(shifts)):
+        raise ValueError("Shifts must be non-negative whole numbers of samples")
+    shifts = shifts.astype(np.int64)
+    num_times = array.shape[0]
+    shifted = np.zeros(
+        (num_times + shifts.max(), array.shape[1]), dtype=dtype or array.dtype
+    )
+    for ichan, shift in enumerate(shifts):
+        shifted[shift : shift + num_times, ichan] = array[:, ichan]
+    return shifted
+
+
 def calculate_dm_boxcar_widths(
     dm: float,
     sampling_time: float,
