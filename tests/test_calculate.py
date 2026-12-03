@@ -2,6 +2,7 @@
 """
 Test will.calculate
 """
+
 from unittest import mock
 
 import numpy as np
@@ -39,12 +40,15 @@ def test_log_normal_from_stats():
     """
     median = 5e5
     std = 0.1 * median
-    num_samples = 100
+    num_samples = 10000
     distro = calculate.log_normal_from_stats(median, std, num_samples)
 
-    # 17% seems generous enough
-    assert np.std(distro) / std - 1 < 0.17
-    assert np.median(distro) / median - 1 < 0.17
+    # With 10000 samples the sample std scatters by 0.74% and the sample
+    # median by 0.13%, so 5% either way is about 7 standard errors: it fails
+    # only if the distribution is wrong. (With 100 samples and a one-sided 17%,
+    # the std check failed about 1% of the time by chance.)
+    assert np.abs(np.std(distro) / std - 1) < 0.05
+    assert np.abs(np.median(distro) / median - 1) < 0.05
     assert len(distro) == num_samples
 
 
@@ -567,7 +571,8 @@ class TestRescalePulse:
             freq_factor=None,
         )
         time_samples, time_freqs = folded_time.shape
-        assert time_samples == self.simple_pulse_sampled.shape[0] // time_factor
+        # rescale_pulse pads a length that is not a multiple of the factor
+        assert time_samples == -(-self.simple_pulse_sampled.shape[0] // time_factor)
         assert time_freqs == self.simple_pulse_sampled.shape[1]
         assert self.pulse_energy == folded_time.sum()
 
@@ -583,7 +588,7 @@ class TestRescalePulse:
         )
         time_samples, time_freqs = folded_freq.shape
         assert time_samples == self.simple_pulse_sampled.shape[0]
-        assert time_freqs == self.simple_pulse_sampled.shape[1] // freq_factor
+        assert time_freqs == -(-self.simple_pulse_sampled.shape[1] // freq_factor)
         assert self.pulse_energy == folded_freq.sum()
 
     def test_fold_in_both(self):
@@ -598,6 +603,6 @@ class TestRescalePulse:
             freq_factor=freq_factor,
         )
         time_samples, time_freqs = folded.shape
-        assert time_samples == self.simple_pulse_sampled.shape[0] // time_factor
-        assert time_freqs == self.simple_pulse_sampled.shape[1] // freq_factor
+        assert time_samples == -(-self.simple_pulse_sampled.shape[0] // time_factor)
+        assert time_freqs == -(-self.simple_pulse_sampled.shape[1] // freq_factor)
         assert self.pulse_energy == folded.sum()

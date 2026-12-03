@@ -109,6 +109,80 @@ class TestGaussWithTailLocations:
             create.gauss_with_tail_locations(0.1, 1024, 20, num_samples, back_end="joe")
 
 
+class TestArbitraryArrayCdf:
+    """
+    Sampling locations from an array of weights.
+    """
+
+    @staticmethod
+    def test_delta():
+        """
+        All the weight at one index: every draw lands there.
+        """
+        weights = np.array([0, 0, 0, 1, 0, 0, 0], dtype=float)
+        drawn = create.arbitrary_array_cdf(weights, np.arange(7), 10000)
+        np.testing.assert_array_equal(drawn, 3)
+
+    @staticmethod
+    def test_probabilities():
+        """
+        Each location is drawn in proportion to its weight, including the
+        first, and zero weights are never drawn.
+        """
+        np.random.seed(2026)
+        weights = np.array([0.2, 0.5, 0.0, 0.3])
+        num = 400000
+        drawn = create.arbitrary_array_cdf(weights, np.arange(4), num)
+        counts = np.bincount(drawn.astype(int), minlength=4) / num
+        np.testing.assert_allclose(counts, weights, atol=4 * np.sqrt(0.25 / num))
+        assert counts[2] == 0
+
+    @staticmethod
+    def test_locations_and_input():
+        """
+        Returns the given locations, and leaves the caller's array unchanged
+        when it shifts slightly negative weights.
+        """
+        weights = np.array([1.0, -1e-6, 3.0])
+        before = weights.copy()
+        drawn = create.arbitrary_array_cdf(weights, np.array([10, 20, 30]), 1000)
+        assert set(np.unique(drawn)) <= {10.0, 20.0, 30.0}
+        np.testing.assert_array_equal(weights, before)
+
+    @staticmethod
+    def test_gauss_pulse_sampling_unbiased():
+        """
+        A sampled GaussPulse has the centroid of its pdf in time and channel.
+        """
+        np.random.seed(7)
+        pulse = create.GaussPulse(
+            relative_intensities=1,
+            sigma_times=0.00256,
+            sigma_freqs=50,
+            center_freqs=1400.0,
+            pulse_thetas=0,
+            offsets=0,
+            dm=0,
+            tau=0,
+            chan_freqs=np.linspace(1919.0, 960.0, 64),
+            tsamp=0.000256,
+            spectral_index_alpha=0,
+            nscint=0,
+            phi=0,
+        )
+        num = 400000
+        sampled = pulse.sample_pulse(num).astype(float)[: pulse.pulse_width]
+        pdf = pulse.pulse_pdf
+
+        def centroid(array, axis):
+            profile = array.sum(axis=axis)
+            return (profile * np.arange(len(profile))).sum() / profile.sum()
+
+        # statistical error of the centroid is about sigma / sqrt(num) < 0.02
+        np.testing.assert_allclose(centroid(sampled, 1), centroid(pdf, 1), atol=0.02)
+        np.testing.assert_allclose(centroid(sampled, 0), centroid(pdf, 0), atol=0.02)
+
+
 class TestBuildPulse:
     """
     Test that the location arrays correctly build the pulse
@@ -159,16 +233,103 @@ def test_scintillation():
 
 def test_scatter_profile():
     """
-    Scatter profile should be 1 at the top frequency.
+    One unit-area exponential kernel per channel, with a scattering time that
+    scales as frequency**-4.
     """
     nchans = 10
+    tau = 4.0
     chans = np.linspace(960, 1400, nchans)
     ref = chans[len(chans) // 2]
-    scatter = create.scatter_profile(chans, ref, 1)
+    kernels = create.scatter_profile(chans, ref, tau)
+    tau_nu = tau * (chans / ref) ** -4
 
-    assert scatter[0] == 1
-    np.testing.assert_almost_equal(scatter[-1], 0, decimal=3)
-    assert scatter.size == nchans
+    assert kernels.shape == (int(np.ceil(8 * tau_nu.max())) + 1, nchans)
+    np.testing.assert_allclose(kernels.sum(axis=0), 1)
+    # after the first sample each kernel falls by exp(-1 / tau_nu) per sample
+    np.testing.assert_allclose(-1 / np.log(kernels[2] / kernels[1]), tau_nu)
+    np.testing.assert_allclose(-1 / np.log(kernels[6] / kernels[5]), tau_nu)
+    # the tail starts at t = 0, the centre of sample 0, which holds half a sample of it
+    np.testing.assert_allclose(
+        kernels[0],
+        (1 - np.exp(-0.5 / tau_nu)) / (1 - np.exp(-(len(kernels) - 0.5) / tau_nu)),
+    )
+
+
+def test_scatter_profile_short_tau():
+    """
+    A scattering time much shorter than a sample leaves the pulse in place,
+    and tau=0 gives a delta function.
+    """
+    chans = np.linspace(1400, 960, 8)
+    short = create.scatter_profile(chans, chans[4], 1e-3)
+    np.testing.assert_allclose(short[0], 1)
+    none = create.scatter_profile(chans, chans[4], 0)
+    assert none.shape == (1, chans.size)
+    np.testing.assert_allclose(none, 1)
+
+
+@pytest.mark.parametrize("descending", [True, False])
+def test_gauss_pulse_scattering_per_channel(descending):
+    """
+    GaussPulse delays each channel by its own scattering time,
+    tau * (f / f_mid)**-4, and keeps each channel's energy.
+    """
+    nchans = 64
+    tau = 6.0
+    chan_freqs = np.linspace(1919.0, 960.0, nchans)
+    if not descending:
+        chan_freqs = chan_freqs[::-1].copy()
+    common = {
+        "relative_intensities": 1,
+        "sigma_times": 0.000512,
+        "sigma_freqs": 1e5,  # flat spectrum
+        "center_freqs": 1400.0,
+        "pulse_thetas": 0,
+        "offsets": 0,
+        "dm": 0,
+        "chan_freqs": chan_freqs,
+        "tsamp": 0.000256,
+        "spectral_index_alpha": 0,
+        "nscint": 0,
+        "phi": 0,
+    }
+    scattered = create.GaussPulse(tau=tau, **common).pulse_pdf
+    plain = create.GaussPulse(tau=0, **common).pulse_pdf
+    times = np.arange(scattered.shape[0])[:, None]
+
+    def centroid(pdf):
+        return (pdf * times[: len(pdf)]).sum(axis=0) / pdf.sum(axis=0)
+
+    tau_nu = tau * (chan_freqs / chan_freqs[nchans // 2]) ** -4
+    delay = centroid(scattered) - centroid(plain)
+    np.testing.assert_allclose(delay, tau_nu, rtol=0.02, atol=0.05)
+    energy_ratio = scattered.sum(axis=0) / plain.sum(axis=0)
+    np.testing.assert_allclose(energy_ratio, energy_ratio.mean(), rtol=1e-3)
+
+
+def test_simple_pulse_scattering():
+    """
+    SimpleGaussPulse gets one exponential tail with the given scattering time.
+    """
+    common = {
+        "sigma_time": 0.000512,
+        "sigma_freq": 100,
+        "center_freq": 1400,
+        "dm": 0,
+        "chan_freqs": np.linspace(1919.0, 960.0, 64),
+        "tsamp": 0.000256,
+        "spectral_index_alpha": 0,
+        "nscint": 0,
+        "phi": 0,
+    }
+    tau = 10.0
+    scattered = create.SimpleGaussPulse(tau=tau, **common).pulse_time_profile
+    plain = create.SimpleGaussPulse(tau=0, **common).pulse_time_profile
+
+    def centroid(profile):
+        return (profile * np.arange(len(profile))).sum() / profile.sum()
+
+    np.testing.assert_allclose(centroid(scattered) - centroid(plain), tau, rtol=0.02)
 
 
 class TestOptimalBoxcarWidth:
@@ -484,3 +645,179 @@ class TestDynamicCreator:
 
         clone_shape = create.clone_spectra(self.dynamic, median_filter_length=2).shape
         assert clone_shape == self.dynamic.shape
+
+
+@pytest.mark.parametrize("descending", [True, False])
+def test_center_freq_channel_order(descending):
+    """
+    center_freq lands at the requested frequency in both channel orders.
+    """
+    chan_freqs = np.linspace(960.0, 1919.0, 4096)
+    if descending:
+        chan_freqs = chan_freqs[::-1].copy()
+    channel_bw = np.abs(chan_freqs[1] - chan_freqs[0])
+    center_freq = 1400.0
+    common = {
+        "dm": 0,
+        "tau": 0,
+        "chan_freqs": chan_freqs,
+        "tsamp": 0.000256,
+        "spectral_index_alpha": 0,
+        "nscint": 0,
+        "phi": 0,
+    }
+    simple = create.SimpleGaussPulse(
+        sigma_time=0.001, sigma_freq=100, center_freq=center_freq, **common
+    )
+    multi = create.GaussPulse(
+        relative_intensities=[1],
+        sigma_times=[0.001],
+        sigma_freqs=[100],
+        center_freqs=[center_freq],
+        pulse_thetas=[0],
+        offsets=[0],
+        **common,
+    )
+    simple_peak = chan_freqs[simple.pulse_freq_profile.argmax()]
+    multi_peak = chan_freqs[multi.pulse_pdf.sum(axis=0).argmax()]
+    assert np.abs(simple_peak - center_freq) <= channel_bw
+    assert np.abs(multi_peak - center_freq) <= channel_bw
+
+
+def _fine_average(function, positions, oversample=4000):
+    """
+    Average a function over unit samples centred on positions, numerically
+    (midpoint rule).
+    """
+    offsets = (np.arange(oversample) + 0.5) / oversample - 0.5
+    return np.mean([function(positions + offset) for offset in offsets], axis=0)
+
+
+@pytest.mark.parametrize("sig", [0.2, 0.7, 1.6, 5.0])
+@pytest.mark.parametrize("mu", [10.0, 10.3, 10.5])
+def test_gaussian_sample_average(sig, mu):
+    """
+    Exact sample average of the Gaussian: matches a numerical average and
+    keeps the area, sig * sqrt(2 pi), for any width. For widths of a sample or
+    more the sampled pulse also keeps the centroid, mu, and for wide pulses
+    equals point values.
+    """
+    domain = np.arange(-40, 61, dtype=float)
+    averaged = create.gaussian_sample_average(domain, mu, sig)
+    expected = _fine_average(lambda t: create.gaussian(t, mu, sig), domain)
+    np.testing.assert_allclose(averaged, expected, atol=2e-6)
+    np.testing.assert_allclose(averaged.sum(), sig * np.sqrt(2 * np.pi), rtol=1e-6)
+    if sig >= 1:
+        # off by about exp(-2 pi^2 sig^2), which is 3e-9 at sig = 1
+        np.testing.assert_allclose(
+            (averaged * domain).sum() / averaged.sum(), mu, atol=1e-6
+        )
+    if sig >= 5:
+        np.testing.assert_allclose(
+            averaged, create.gaussian(domain, mu, sig), atol=1 / (20 * sig**2)
+        )
+
+
+@pytest.mark.parametrize("theta", [0, np.pi / 7, -np.pi / 60])
+@pytest.mark.parametrize("y_sig", [0.3, 1.2, 4.0])
+def test_skewed_gauss_sample_average(theta, y_sig):
+    """
+    Exact sample average in time of the tilted 2D Gaussian matches a
+    numerical average, for any angle.
+    """
+    chans, times = np.meshgrid(np.arange(0, 40.0), np.arange(0, 30.0))
+    kwargs = {"x_mu": 18.4, "y_mu": 12.3, "x_sig": 6.0, "y_sig": y_sig, "theta": theta}
+    averaged = create.skewed_gauss_sample_average(chans, times, **kwargs)
+    expected = _fine_average(
+        lambda t: create.skewed_gauss(chans, t, **kwargs), times.astype(float)
+    )
+    np.testing.assert_allclose(averaged, expected, atol=2e-6)
+
+
+def test_simple_pulse_sub_sample_width():
+    """
+    SimpleGaussPulse keeps widths that are not whole samples. Before, sig was
+    rounded: 0.3 samples gave an empty pulse and 0.7 or 1.6 became 1 or 2.
+    Now the pulse holds the right area, and from a sample up its centroid is
+    4 sig and its variance sig**2 plus the 1/12 sample**2 of averaging over a
+    sample.
+    """
+    tsamp = 0.000256
+    for sig in (0.3, 0.7, 1.6, 2.5):
+        pulse = create.SimpleGaussPulse(
+            sigma_time=sig * tsamp,
+            sigma_freq=0.1,  # narrower than a channel
+            center_freq=1400.1,
+            dm=0,
+            tau=0,
+            chan_freqs=np.linspace(1919.0, 960.0, 4096),
+            tsamp=tsamp,
+            spectral_index_alpha=0,
+            nscint=0,
+            phi=0,
+        )
+        profile = pulse.pulse_time_profile
+        # the pulse window ends 4 sig either side, which loses 6e-5 of the area
+        np.testing.assert_allclose(profile.sum(), sig * np.sqrt(2 * np.pi), rtol=1e-4)
+        if sig >= 1:
+            times = np.arange(len(profile))
+            mean = (profile * times).sum() / profile.sum()
+            variance = (profile * (times - mean) ** 2).sum() / profile.sum()
+            # to within the 4-sigma cut of the pulse window (variance: about 0.1%)
+            np.testing.assert_allclose(mean, 4 * sig, atol=1e-4)
+            np.testing.assert_allclose(variance, sig**2 + 1 / 12, rtol=3e-3)
+        assert pulse.pulse_freq_profile.sum() > 0
+        assert pulse.sample_pulse(1000).sum() == 1000
+
+
+def test_gauss_pulse_sub_sample_offset():
+    """
+    GaussPulse places components to a fraction of a sample (before, offsets
+    were rounded to whole samples, so 0.3 samples did not move the pulse).
+    """
+    tsamp = 0.000256
+    common = {
+        "relative_intensities": 1,
+        "sigma_times": 1.0 * tsamp,
+        "sigma_freqs": 200,
+        "center_freqs": 1400.0,
+        "pulse_thetas": 0,
+        "dm": 0,
+        "tau": 0,
+        "chan_freqs": np.linspace(1919.0, 960.0, 256),
+        "tsamp": tsamp,
+        "spectral_index_alpha": 0,
+        "nscint": 0,
+        "phi": 0,
+    }
+
+    def centroid(pdf):
+        profile = pdf.sum(axis=1)
+        return (profile * np.arange(len(profile))).sum() / profile.sum()
+
+    base = create.GaussPulse(offsets=0, **common).pulse_pdf
+    shifted = create.GaussPulse(offsets=0.3 * tsamp, **common).pulse_pdf
+    # to within the 4-sigma cut of the pulse window
+    np.testing.assert_allclose(centroid(shifted) - centroid(base), 0.3, atol=1e-4)
+
+
+def test_non_positive_width():
+    """
+    Zero widths are rejected rather than giving an empty pulse.
+    """
+    with pytest.raises(ValueError):
+        create.GaussPulse(
+            relative_intensities=1,
+            sigma_times=0,
+            sigma_freqs=200,
+            center_freqs=1400.0,
+            pulse_thetas=0,
+            offsets=0,
+            dm=0,
+            tau=0,
+            chan_freqs=np.linspace(1919.0, 960.0, 64),
+            tsamp=0.000256,
+            spectral_index_alpha=0,
+            nscint=0,
+            phi=0,
+        )
