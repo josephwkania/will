@@ -770,6 +770,28 @@ def _sample_dispersed(
     return calculate.shift_channels(pulse_array, whole_delays, dtype=dtype)
 
 
+def _expected_dispersed(
+    pulse_pdf: np.ndarray, whole_delays: np.ndarray, energy: float
+) -> np.ndarray:
+    """
+    The mean of _sample_dispersed: the pdf scaled to a total of energy and
+    delayed by whole samples.
+
+    Args:
+        pulse_pdf: Pulse pdf with time along axis 0, one column per channel,
+                   including any fractional-sample delays.
+
+        whole_delays: Whole-sample delay of each channel.
+
+        energy: Total of the returned pulse.
+
+    Returns:
+        Dispersed pulse as floats, the same shape as a sampled pulse.
+    """
+    pdf = np.clip(np.asarray(pulse_pdf, dtype=float), 0, None)
+    return calculate.shift_channels(energy * pdf / pdf.sum(), whole_delays)
+
+
 @dataclass
 class SimpleGaussPulse:
     """
@@ -960,6 +982,22 @@ class SimpleGaussPulse:
         logging.debug("Calculating %i locations.", nsamp)
         return _sample_dispersed(self.pulse_pdf, self.dispersion_shifts, nsamp, dtype)
 
+    def expected_pulse(self, energy: float = 1.0) -> np.ndarray:
+        """
+        The dispersed pulse without photon noise: what sample_pulse(energy)
+        gives on average, with the same shape.
+
+        Use it to inject a pulse of known shape (scaled to a target S/N, say)
+        or as the noise-free truth for a sampled one.
+
+        Args:
+            energy: Total of the returned pulse (Optional).
+
+        Returns:
+            2D float ndarray with the dispersed pulse, summing to energy.
+        """
+        return _expected_dispersed(self.pulse_pdf, self.dispersion_shifts, energy)
+
 
 @dataclass
 class TwoDimensionalPulse:
@@ -1041,6 +1079,22 @@ class TwoDimensionalPulse:
         """
         logging.debug("Calculating %i locations.", nsamp)
         return _sample_dispersed(self.pulse_pdf, self.dispersion_shifts, nsamp, dtype)
+
+    def expected_pulse(self, energy: float = 1.0) -> np.ndarray:
+        """
+        The dispersed pulse without photon noise: what sample_pulse(energy)
+        gives on average, with the same shape.
+
+        Use it to inject a pulse of known shape (scaled to a target S/N, say)
+        or as the noise-free truth for a sampled one.
+
+        Args:
+            energy: Total of the returned pulse (Optional).
+
+        Returns:
+            2D float ndarray with the dispersed pulse, summing to energy.
+        """
+        return _expected_dispersed(self.pulse_pdf, self.dispersion_shifts, energy)
 
 
 @dataclass
@@ -1308,6 +1362,22 @@ class GaussPulse:
         """
         logging.debug("Calculating %i locations.", nsamp)
         return _sample_dispersed(self.pulse_pdf, self.dispersion_shifts, nsamp, dtype)
+
+    def expected_pulse(self, energy: float = 1.0) -> np.ndarray:
+        """
+        The dispersed pulse without photon noise: what sample_pulse(energy)
+        gives on average, with the same shape.
+
+        Use it to inject a pulse of known shape (scaled to a target S/N, say)
+        or as the noise-free truth for a sampled one.
+
+        Args:
+            energy: Total of the returned pulse (Optional).
+
+        Returns:
+            2D float ndarray with the dispersed pulse, summing to energy.
+        """
+        return _expected_dispersed(self.pulse_pdf, self.dispersion_shifts, energy)
 
 
 def filter_weights(

@@ -966,3 +966,47 @@ def test_gauss_pulse_tilted_window(theta):
     np.testing.assert_allclose(pulse.pulse_pdf.sum(), whole, rtol=1e-4)
     if theta == 0:
         assert pulse.pulse_width == 33  # 16 sigma + 1, as before
+
+
+@pytest.mark.parametrize("kind", ["simple", "gauss", "two_dimensional"])
+def test_expected_pulse(kind):
+    """
+    expected_pulse has the shape of a sampled pulse, sums to the energy, is
+    the mean of sampled pulses, and (for the analytic classes) arrives at
+    the exact dispersion delays.
+    """
+    chan_freqs, common = _dispersion_common(True, nchans=32)
+    if kind == "simple":
+        pulse = create.SimpleGaussPulse(
+            sigma_time=2 * 256e-6, sigma_freq=300.0, center_freq=1440.0, **common
+        )
+    elif kind == "gauss":
+        pulse = create.GaussPulse(
+            relative_intensities=1,
+            sigma_times=2 * 256e-6,
+            sigma_freqs=300.0,
+            center_freqs=1440.0,
+            pulse_thetas=0,
+            offsets=0,
+            **common,
+        )
+    else:
+        pdf = np.zeros((12, 32))
+        pdf[4:8] = 1.0
+        pulse = create.TwoDimensionalPulse(
+            pulse_pdf=pdf, chan_freqs=chan_freqs, tsamp=256e-6, dm=300.0
+        )
+    energy = 2.5e6
+    expected = pulse.expected_pulse(energy)
+    np.random.seed(17)
+    sampled = pulse.sample_pulse(int(energy)).astype(float)
+    assert expected.shape == sampled.shape
+    np.testing.assert_allclose(expected.sum(), energy)
+    # Poisson-like scatter of each sampled value about its expectation
+    scatter = (sampled - expected) / np.sqrt(expected + 1)
+    assert np.abs(scatter).max() < 6
+    assert abs(scatter.mean()) < 0.05
+    if kind != "two_dimensional":
+        arrival = _channel_centroids(expected)
+        delays = arrival - arrival[np.argmax(chan_freqs)]
+        np.testing.assert_allclose(delays, _exact_delays(chan_freqs), atol=1e-3)
