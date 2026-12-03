@@ -926,3 +926,43 @@ def test_two_dimensional_pulse_whole_sample_dispersion(descending):
     sampled = pulse.sample_pulse(50000)
     first = np.array([np.flatnonzero(sampled[:, i])[0] for i in range(32)])
     np.testing.assert_array_equal(first - 3, np.round(_exact_delays(chan_freqs)))
+
+
+@pytest.mark.parametrize("theta", [0.0, 0.02, -0.02, 0.1, -0.1, 0.3])
+def test_gauss_pulse_tilted_window(theta):
+    """
+    The window holds a tilted component whole (before, it held 89% at
+    theta = 0.1 for a 300 MHz-wide spectrum), and untilted pulses keep the
+    window length they had.
+    """
+    chan_freqs = np.linspace(1919.0, 960.0, 256)
+    channel_bw = 959.0 / 255
+    common = {
+        "relative_intensities": 1,
+        "sigma_times": 2 * 256e-6,
+        "sigma_freqs": 300.0,
+        "center_freqs": 1440.0,
+        "pulse_thetas": theta,
+        "offsets": 0,
+        "dm": 0,
+        "tau": 0,
+        "chan_freqs": chan_freqs,
+        "tsamp": 256e-6,
+        "spectral_index_alpha": 0,
+        "nscint": 0,
+        "phi": 0,
+    }
+    pulse = create.GaussPulse(**common)
+    chans, times = np.meshgrid(np.arange(256.0), np.arange(-3000.0, 3000.0))
+    whole = create.skewed_gauss_sample_average(
+        chans,
+        times,
+        x_mu=(1440.0 - 960.0) / channel_bw,
+        y_mu=0.0,
+        x_sig=300.0 / channel_bw,
+        y_sig=2.0,
+        theta=theta,
+    ).sum()
+    np.testing.assert_allclose(pulse.pulse_pdf.sum(), whole, rtol=1e-4)
+    if theta == 0:
+        assert pulse.pulse_width == 33  # 16 sigma + 1, as before

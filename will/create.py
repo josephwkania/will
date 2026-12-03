@@ -668,6 +668,52 @@ def optimal_boxcar_width(
     return boxcar_widths[max_idx]
 
 
+def _tilted_time_extent(
+    x_lo: float,
+    x_hi: float,
+    x_mu: float,
+    x_sig: float,
+    y_sig: float,
+    theta: float,
+    num_sigma: float = 4.0,
+) -> Tuple[float, float]:
+    """
+    Time span of a `skewed_gauss` component over channels x_lo to x_hi.
+
+    At channel x the component is a Gaussian in time centred at
+    y_mu - b (x - x_mu) / 2c with sigma 1 / sqrt(2c) (see
+    `skewed_gauss_sample_average`), so over the band it runs from the earliest
+    to the latest of those centres, num_sigma sigmas either side.
+
+    Args:
+        x_lo, x_hi: First and last channel position.
+
+        x_mu, x_sig, y_sig, theta: The component, as in `skewed_gauss`.
+
+        num_sigma: Sigmas to include either side (Optional).
+
+    Returns:
+        Start and end of the component relative to y_mu [samples].
+    """
+    cos_t_2 = np.cos(theta) ** 2
+    sin_t_2 = np.sin(theta) ** 2
+    sin_2t = np.sin(2.0 * theta)
+    b = 0.5 * ((sin_2t / x_sig**2) - (sin_2t / y_sig**2))
+    c = 0.5 * ((sin_t_2 / x_sig**2) + (cos_t_2 / y_sig**2))
+    # only channels within num_sigma of the frequency peak matter; beyond that
+    # the component has faded. Its spread in frequency is
+    # 1 / sqrt(2 (a - b^2 / 4c)) = sqrt(x_sig^2 cos^2 + y_sig^2 sin^2)
+    x_spread = np.sqrt(x_sig**2 * cos_t_2 + y_sig**2 * sin_t_2)
+    x_ends = np.clip(
+        np.array([x_lo, x_hi], dtype=float),
+        x_mu - num_sigma * x_spread,
+        x_mu + num_sigma * x_spread,
+    )
+    centres = -b * (x_ends - x_mu) / (2 * c)
+    half = num_sigma / np.sqrt(2 * c)
+    return float(centres.min() - half), float(centres.max() + half)
+
+
 def _split_delays(
     dm: float, chan_freqs: np.ndarray, tsamp: float, exact: bool = True
 ) -> Tuple[np.ndarray, np.ndarray]:
@@ -1155,20 +1201,42 @@ class GaussPulse:
             self.dm, self.chan_freqs, self.tsamp
         )
         gauss_widths = 8 * sigmas_time_samples
-        self.pulse_width = (
-            int(
-                np.ceil(
-                    gauss_widths[0]
-                    + gauss_widths[-1]
-                    + self.offsets.sum()
-                    + 8 * tau_max
-                    + 3 * (np.sin(self.pulse_thetas) * sigmas_freq_samples).argmax()
-                    + max_dm_boxcar
+        # a tilted component spreads in time across the band: find where each
+        # one starts and ends, so none is cut off at either end of the window
+        extents = np.array(
+            [
+                _tilted_time_extent(
+                    chan_indices.min(),
+                    chan_indices.max(),
+                    freq_center_indices[j],
+                    sigmas_freq_samples[j],
+                    sigmas_time_samples[j],
+                    self.pulse_thetas[j],
                 )
-            )
-            + 1
-            + (1 if np.any(self.dispersion_fractions > 0) else 0)
+                for j in range(self.relative_intensities.size)
+            ]
         )
+        # the first component's centre, from the window start (4 sigma unless a
+        # tilted component would start before the window)
+        self._time_origin = max(
+            gauss_widths[0] / 2, np.max(-extents[:, 0] - self.offsets)
+        )
+        fraction_sample = 1 if np.any(self.dispersion_fractions > 0) else 0
+        needed = (
+            np.max(self._time_origin + self.offsets + extents[:, 1])
+            + 8 * tau_max
+            + max_dm_boxcar
+        )
+        # the previous length, kept as a minimum so untilted pulses are unchanged
+        previous = np.ceil(
+            gauss_widths[0]
+            + gauss_widths[-1]
+            + self.offsets.sum()
+            + 8 * tau_max
+            + 3 * (np.sin(self.pulse_thetas) * sigmas_freq_samples).argmax()
+            + max_dm_boxcar
+        )
+        self.pulse_width = int(max(previous, np.ceil(needed))) + 1 + fraction_sample
         time_indices = np.arange(0, self.pulse_width)
         chan_indices, time_indices = np.meshgrid(chan_indices, time_indices)
 
@@ -1182,7 +1250,7 @@ class GaussPulse:
                 y=time_indices,
                 x_mu=freq_center_indices[j],
                 y_mu=self.offsets[j]
-                + gauss_widths[0] / 2
+                + self._time_origin
                 + self.dispersion_fractions[None, :],
                 x_sig=sigmas_freq_samples[j],
                 y_sig=sigmas_time_samples[j],
