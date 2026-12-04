@@ -243,7 +243,10 @@ def test_scatter_profile():
     kernels = create.scatter_profile(chans, ref, tau)
     tau_nu = tau * (chans / ref) ** -4
 
-    assert kernels.shape == (int(np.ceil(8 * tau_nu.max())) + 1, nchans)
+    assert kernels.shape == (
+        int(np.ceil(create.SCATTER_TAIL * tau_nu.max())) + 1,
+        nchans,
+    )
     np.testing.assert_allclose(kernels.sum(axis=0), 1)
     # after the first sample each kernel falls by exp(-1 / tau_nu) per sample
     np.testing.assert_allclose(-1 / np.log(kernels[2] / kernels[1]), tau_nu)
@@ -253,6 +256,30 @@ def test_scatter_profile():
         kernels[0],
         (1 - np.exp(-0.5 / tau_nu)) / (1 - np.exp(-(len(kernels) - 0.5) / tau_nu)),
     )
+
+
+def _full_tail_mean(chan_freqs, ref_freq, tau):
+    """Mean delay (samples) of each channel's scattering kernel, with the tail
+    kept to 60 tau, where cutting it changes the mean by less than 1e-24 tau."""
+    tau_nu = tau * (np.asarray(chan_freqs) / ref_freq) ** -4
+    kernels = create.scatter_profile(
+        chan_freqs, ref_freq, tau, num_times=int(np.ceil(60 * tau_nu.max())) + 1
+    )
+    return (kernels * np.arange(len(kernels))[:, None]).sum(axis=0)
+
+
+@pytest.mark.parametrize("tau", [2.0, 20.0, 200.0])
+def test_scatter_profile_tail_mean(tau):
+    """
+    The default kernel keeps enough of the tail that its mean delay is the full
+    tail's to 1e-5 of tau. A tail cut at 8 tau and renormalised is 0.27% early.
+    """
+    chans = np.linspace(1919.0, 960.0, 16)
+    ref = chans[0]
+    kernels = create.scatter_profile(chans, ref, tau)
+    mean = (kernels * np.arange(len(kernels))[:, None]).sum(axis=0)
+    tau_nu = tau * (chans / ref) ** -4
+    assert np.all(np.abs(mean - _full_tail_mean(chans, ref, tau)) <= 1e-5 * tau_nu)
 
 
 def test_scatter_profile_short_tau():
@@ -300,9 +327,14 @@ def test_gauss_pulse_scattering_per_channel(descending):
     def centroid(pdf):
         return (pdf * times[: len(pdf)]).sum(axis=0) / pdf.sum(axis=0)
 
-    tau_nu = tau * (chan_freqs / chan_freqs[nchans // 2]) ** -4
+    ref = chan_freqs[nchans // 2]
+    tau_nu = tau * (chan_freqs / ref) ** -4
     delay = centroid(scattered) - centroid(plain)
     np.testing.assert_allclose(delay, tau_nu, rtol=0.02, atol=0.05)
+    # and exactly the full tail's mean delay: none of it is cut off
+    assert np.all(
+        np.abs(delay - _full_tail_mean(chan_freqs, ref, tau)) <= 1e-4 * tau_nu
+    )
     energy_ratio = scattered.sum(axis=0) / plain.sum(axis=0)
     np.testing.assert_allclose(energy_ratio, energy_ratio.mean(), rtol=1e-3)
 
@@ -330,6 +362,14 @@ def test_simple_pulse_scattering():
         return (profile * np.arange(len(profile))).sum() / profile.sum()
 
     np.testing.assert_allclose(centroid(scattered) - centroid(plain), tau, rtol=0.02)
+    # and exactly the full tail's mean delay: none of it is cut off
+    ref = common["chan_freqs"][32]
+    np.testing.assert_allclose(
+        centroid(scattered) - centroid(plain),
+        _full_tail_mean([ref], ref, tau)[0],
+        rtol=0,
+        atol=1e-4 * tau,
+    )
 
 
 class TestOptimalBoxcarWidth:

@@ -15,6 +15,11 @@ from scipy import integrate, interpolate, ndimage, signal, special, stats
 
 from . import calculate
 
+# Scattering times of tail kept in a pulse's window. A tail cut at L tau and
+# renormalised to unit area has its mean moved earlier by
+# tau * L * exp(-L) / (1 - exp(-L)): 0.27% of tau at L = 8, 5e-6 of tau at 15.
+SCATTER_TAIL = 15
+
 
 # pylint: disable=invalid-name
 def gaussian(domain: np.ndarray, mu: float, sig: float) -> np.ndarray:
@@ -634,8 +639,10 @@ def scatter_profile(
         tau: Scattering time at ref_freq [samples] (Optional).
 
         num_times: Length of the kernels [samples] (Optional). Default:
-                   long enough for 8 scattering times of the most scattered
-                   channel. A kernel cut short is renormalised to unit area.
+                   long enough for SCATTER_TAIL (15) scattering times of the
+                   most scattered channel. A kernel cut short is renormalised
+                   to unit area, which moves its mean earlier (see
+                   SCATTER_TAIL).
 
     Return:
         Kernels with shape (num_times, len(chan_freqs)).
@@ -647,7 +654,7 @@ def scatter_profile(
     """
     tau_nu = scattering_times(np.atleast_1d(chan_freqs), ref_freq, tau)
     if num_times is None:
-        num_times = int(np.ceil(8 * max(tau_nu.max(), 0))) + 1
+        num_times = int(np.ceil(SCATTER_TAIL * max(tau_nu.max(), 0))) + 1
     if tau <= 0:
         kernels = np.zeros((num_times, tau_nu.size))
         kernels[0] = 1
@@ -976,7 +983,7 @@ class SimpleGaussPulse:
         self.gauss_width = int(np.ceil(8 * sigma_time_samples)) + 1
         self.pulse_width = int(
             self.gauss_width
-            + np.ceil(8 * max(self.tau, 0))
+            + np.ceil(SCATTER_TAIL * max(self.tau, 0))
             + (1 if np.any(self.dispersion_fractions > 0) else 0)
         )
         self.time_indices = np.arange(0, self.pulse_width)
@@ -1383,15 +1390,16 @@ class GaussPulse:
         fraction_sample = 1 if np.any(self.dispersion_fractions > 0) else 0
         needed = (
             np.max(self._time_origin + self.offsets + extents[:, 1])
-            + 8 * tau_max
+            + SCATTER_TAIL * tau_max
             + smear_half
         )
-        # the previous length, kept as a minimum so untilted pulses are unchanged
+        # the previous length, kept as a minimum so untilted pulses keep it
+        # (apart from the scattering tail, now SCATTER_TAIL tau long)
         previous = np.ceil(
             gauss_widths[0]
             + gauss_widths[-1]
             + self.offsets.sum()
-            + 8 * tau_max
+            + SCATTER_TAIL * tau_max
             + 3 * (np.sin(self.pulse_thetas) * sigmas_freq_samples).argmax()
             + 2 * smear_half
         )
