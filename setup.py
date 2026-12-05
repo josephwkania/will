@@ -23,7 +23,7 @@ setup(
     author="Joseph W Kania",
     packages=find_packages(),
     # scripts=glob.glob("bin/*"),
-    python_requires=">=3.7, <4",
+    python_requires=">=3.11, <4",
     install_requires=required,
     extras_require={
         "tests": ["pytest", "pytest-cov"],

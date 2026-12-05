@@ -10,11 +10,15 @@ from typing import Callable, Sequence, Tuple, Union
 
 import numpy as np
 from jess.calculators import median_abs_deviation_med, to_dtype
-from jess.dispersion import dedisperse, delay_lost
 from jess.fitters import median_fitter
 from scipy import integrate, interpolate, ndimage, signal, special, stats
 
 from . import calculate
+
+# Scattering times of tail kept in a pulse's window. A tail cut at L tau and
+# renormalised to unit area has its mean moved earlier by
+# tau * L * exp(-L) / (1 - exp(-L)): 0.27% of tau at L = 8, 5e-6 of tau at 15.
+SCATTER_TAIL = 15
 
 
 # pylint: disable=invalid-name
@@ -130,6 +134,7 @@ def skewed_gauss_sample_average(
     x_sig: float,
     y_sig: float,
     theta: float,
+    smear: Union[float, np.ndarray] = 0.0,
 ) -> np.ndarray:
     """
     The 2D Gaussian of `skewed_gauss` averaged over unit-width samples in y.
@@ -139,6 +144,11 @@ def skewed_gauss_sample_average(
     evaluated at points. Equals `skewed_gauss` for widths of a few samples or
     more, and stays right for pulses narrower than a sample or centred between
     samples.
+
+    With smear > 0 the Gaussian is first convolved with a unit-area boxcar
+    smear samples wide, centred on it (intra-channel dispersion smearing). This
+    is also exact for any width, including widths under a sample: it adds
+    smear**2 / 12 to the variance in y and keeps the total and the centre.
 
     Args:
         x: Horizontal Domain from np.meshgrid.
@@ -155,8 +165,12 @@ def skewed_gauss_sample_average(
 
         theta: Rotation angle increasing counterclockwise [radians].
 
+        smear: Width of the boxcar in y [samples], scalar or broadcastable
+               against x and y, e.g. one per channel (Optional).
+
     Returns:
-        2D Gaussian with amplitude one, averaged over each y sample.
+        2D Gaussian with amplitude one (before smearing), averaged over each
+        y sample.
     """
     _check_widths(x_sig, y_sig)
     cos_t_2 = np.cos(theta) ** 2
@@ -172,9 +186,48 @@ def skewed_gauss_sample_average(
     y_center = y_mu - b * xdiff / (2 * c)
     amplitude = np.exp(-(a - b**2 / (4 * c)) * xdiff**2)
     root_c = np.sqrt(c)
-    upper = special.erf(root_c * (y + 0.5 - y_center))
-    lower = special.erf(root_c * (y - 0.5 - y_center))
-    return amplitude * np.sqrt(np.pi) / (2 * root_c) * (upper - lower)
+    z_upper = root_c * (y + 0.5 - y_center)
+    z_lower = root_c * (y - 0.5 - y_center)
+    sample_sum = special.erf(z_upper) - special.erf(z_lower)
+    smear = np.asarray(smear, dtype=float)
+    if np.any(smear < 0):
+        raise ValueError(f"Smearing widths must be non-negative, got {smear}")
+    # half the boxcar in units of z; below 1e-4 the smearing changes the
+    # variance by under 1e-9 sigma^2 and the exact formula loses precision
+    half = root_c * smear / 2
+    smeared = half > 1e-4
+    if np.any(smeared):
+        safe_half = np.where(smeared, half, 1.0)
+        # the average of erf over the boxcar, from its antiderivative
+        boxcar_sum = _erf_antiderivative_sum(
+            z_upper + safe_half,
+            z_upper - safe_half,
+            z_lower + safe_half,
+            z_lower - safe_half,
+        ) / (2 * safe_half)
+        sample_sum = np.where(smeared, np.maximum(boxcar_sum, 0), sample_sum)
+    return amplitude * np.sqrt(np.pi) / (2 * root_c) * sample_sum
+
+
+def _erf_antiderivative_sum(
+    z_a: np.ndarray, z_b: np.ndarray, z_c: np.ndarray, z_d: np.ndarray
+) -> np.ndarray:
+    """
+    F(z_a) - F(z_b) - F(z_c) + F(z_d) for F(z) = z erf(z) + exp(-z^2) / sqrt(pi),
+    whose derivative is erf(z), with z_a >= z_b, z_c >= z_d.
+
+    F(z) = |z| + G(z), where G = exp(-z^2) / sqrt(pi) - |z| erfc(|z|) decays in
+    the tails. The |z| terms cancel exactly when all four have the same sign,
+    so they are left out there, keeping the far tails accurate.
+    """
+
+    def decaying(z):
+        abs_z = np.abs(z)
+        return np.exp(-(z**2)) / np.sqrt(np.pi) - abs_z * special.erfc(abs_z)
+
+    linear = np.abs(z_a) - np.abs(z_b) - np.abs(z_c) + np.abs(z_d)
+    linear = np.where((z_d >= 0) | (z_a <= 0), 0.0, linear)
+    return linear + decaying(z_a) - decaying(z_b) - decaying(z_c) + decaying(z_d)
 
 
 def pulse_with_tail(times: np.ndarray, tau: float = 50) -> np.ndarray:
@@ -220,6 +273,7 @@ def uniform_locations(
     start: int,
     stop: int,
     num_locations: int,
+    rng: Union[np.random.Generator, int, None] = None,
 ) -> np.ndarray:
     """
     Locations based on uniform sampling.
@@ -231,13 +285,18 @@ def uniform_locations(
 
         num_locations: The number of locations to generate.
 
+        rng: Random number generator: a numpy Generator, or a seed for
+             one (Optional). None uses numpy's global random state.
+
     Returns:
         Location indices for one axis.
     """
     logging.debug("Creating %i uniform pulse locations", num_locations)
 
     # The 0.4 makes the rounds on the final sections
-    locations = np.random.uniform(start - 0.4, stop - 0.4, size=num_locations)
+    locations = calculate.get_rng(rng).uniform(
+        start - 0.4, stop - 0.4, size=num_locations
+    )
     np.around(locations, out=locations)
     np.clip(locations, start, stop - 1, out=locations)
     return locations.astype(int)
@@ -293,7 +352,9 @@ class pulse_with_tail_dist(stats.rv_continuous):
         return (1.0 / norm_const) * pulse_with_tail(times, tau=tau)
 
 
-def gauss_with_tail_cdf(times: np.ndarray, tau: float) -> np.ndarray:
+def gauss_with_tail_cdf(
+    times: np.ndarray, tau: float, rng: Union[np.random.Generator, int, None] = None
+) -> np.ndarray:
     """
     Calculate the time locations for a Gaussian pulse with exponential tail.
 
@@ -301,6 +362,9 @@ def gauss_with_tail_cdf(times: np.ndarray, tau: float) -> np.ndarray:
         times: Array with times to consider.
 
         tau: Pulse width.
+
+        rng: Random number generator: a numpy Generator, or a seed for
+             one (Optional). None uses numpy's global random state.
 
     Returns:
         Values sampled from pulse with tail distribution.
@@ -316,12 +380,15 @@ def gauss_with_tail_cdf(times: np.ndarray, tau: float) -> np.ndarray:
     cdf_interp = interpolate.interp1d(pulse_cdf, times)
 
     # need some epsilon b/c 0 in not interpolated
-    uniform_rand = np.random.uniform(0.001, 1, len(times))
+    uniform_rand = calculate.get_rng(rng).uniform(0.001, 1, len(times))
     return cdf_interp(uniform_rand)
 
 
 def arbitrary_array_cdf(
-    array: np.ndarray, locations: float, num_samples: int
+    array: np.ndarray,
+    locations: float,
+    num_samples: int,
+    rng: Union[np.random.Generator, int, None] = None,
 ) -> np.ndarray:
     """
     Draw locations with probabilities proportional to an array.
@@ -332,6 +399,9 @@ def arbitrary_array_cdf(
         locations: The location each weight belongs to.
 
         num_samples: Number of locations to draw.
+
+        rng: Random number generator: a numpy Generator, or a seed for
+             one (Optional). None uses numpy's global random state.
 
     Returns:
         num_samples locations; locations[i] is drawn with probability
@@ -367,7 +437,7 @@ def arbitrary_array_cdf(
 
     pulse_cdf = np.cumsum(array)
     pulse_cdf /= pulse_cdf[-1]
-    uniform_rand = np.random.uniform(0, 1, num_samples)
+    uniform_rand = calculate.get_rng(rng).uniform(0, 1, num_samples)
     # index i is drawn when pulse_cdf[i - 1] <= u < pulse_cdf[i], so with
     # probability array[i]; zero weights are never drawn
     indices = np.searchsorted(pulse_cdf, uniform_rand, side="right")
@@ -381,6 +451,7 @@ def gauss_with_tail_locations(
     tau: int,
     num_locations: int,
     back_end: str = "cdf",
+    rng: Union[np.random.Generator, int, None] = None,
 ) -> np.ndarray:
     """
     Locations based on Gaussian with an exponential tail.
@@ -400,6 +471,9 @@ def gauss_with_tail_locations(
                   cdf creates a CDF an linearly interpolates it. The latter is
                   much faster. (Optional)
 
+        rng: Random number generator: a numpy Generator, or a seed for
+             one (Optional). None uses numpy's global random state.
+
     Returns:
         Location indices for one axis.
 
@@ -414,14 +488,18 @@ def gauss_with_tail_locations(
     time_indices = np.linspace(start, stop, num_locations)
     back_end = back_end.casefold()
     if back_end == "cdf":
-        locations = gauss_with_tail_cdf(time_indices, tau=tau)
+        locations = gauss_with_tail_cdf(time_indices, tau=tau, rng=rng)
     elif back_end == "rvs":
         pulse_distribution = pulse_with_tail_dist(
             name="pulse_distribution", a=start, b=stop
         )
         norm_const = _normalize_pulse_with_tail(time_indices, tau=tau)
         locations = pulse_distribution.rvs(
-            tau=tau, norm_const=norm_const, size=num_locations
+            tau=tau,
+            norm_const=norm_const,
+            size=num_locations,
+            # scipy would seed a legacy RandomState from an int; use a Generator
+            random_state=None if rng is None else calculate.get_rng(rng),
         )
     else:
         raise NotImplementedError(f"{back_end} is not avaliable")
@@ -561,8 +639,10 @@ def scatter_profile(
         tau: Scattering time at ref_freq [samples] (Optional).
 
         num_times: Length of the kernels [samples] (Optional). Default:
-                   long enough for 8 scattering times of the most scattered
-                   channel. A kernel cut short is renormalised to unit area.
+                   long enough for SCATTER_TAIL (15) scattering times of the
+                   most scattered channel. A kernel cut short is renormalised
+                   to unit area, which moves its mean earlier (see
+                   SCATTER_TAIL).
 
     Return:
         Kernels with shape (num_times, len(chan_freqs)).
@@ -574,7 +654,7 @@ def scatter_profile(
     """
     tau_nu = scattering_times(np.atleast_1d(chan_freqs), ref_freq, tau)
     if num_times is None:
-        num_times = int(np.ceil(8 * max(tau_nu.max(), 0))) + 1
+        num_times = int(np.ceil(SCATTER_TAIL * max(tau_nu.max(), 0))) + 1
     if tau <= 0:
         kernels = np.zeros((num_times, tau_nu.size))
         kernels[0] = 1
@@ -667,6 +747,137 @@ def optimal_boxcar_width(
     # noise
     max_idx = len(powers) - np.argmax(powers[::-1]) - 1
     return boxcar_widths[max_idx]
+
+
+def _tilted_time_extent(
+    x_lo: float,
+    x_hi: float,
+    x_mu: float,
+    x_sig: float,
+    y_sig: float,
+    theta: float,
+    num_sigma: float = 4.0,
+) -> Tuple[float, float]:
+    """
+    Time span of a `skewed_gauss` component over channels x_lo to x_hi.
+
+    At channel x the component is a Gaussian in time centred at
+    y_mu - b (x - x_mu) / 2c with sigma 1 / sqrt(2c) (see
+    `skewed_gauss_sample_average`), so over the band it runs from the earliest
+    to the latest of those centres, num_sigma sigmas either side.
+
+    Args:
+        x_lo, x_hi: First and last channel position.
+
+        x_mu, x_sig, y_sig, theta: The component, as in `skewed_gauss`.
+
+        num_sigma: Sigmas to include either side (Optional).
+
+    Returns:
+        Start and end of the component relative to y_mu [samples].
+    """
+    cos_t_2 = np.cos(theta) ** 2
+    sin_t_2 = np.sin(theta) ** 2
+    sin_2t = np.sin(2.0 * theta)
+    b = 0.5 * ((sin_2t / x_sig**2) - (sin_2t / y_sig**2))
+    c = 0.5 * ((sin_t_2 / x_sig**2) + (cos_t_2 / y_sig**2))
+    # only channels within num_sigma of the frequency peak matter; beyond that
+    # the component has faded. Its spread in frequency is
+    # 1 / sqrt(2 (a - b^2 / 4c)) = sqrt(x_sig^2 cos^2 + y_sig^2 sin^2)
+    x_spread = np.sqrt(x_sig**2 * cos_t_2 + y_sig**2 * sin_t_2)
+    x_ends = np.clip(
+        np.array([x_lo, x_hi], dtype=float),
+        x_mu - num_sigma * x_spread,
+        x_mu + num_sigma * x_spread,
+    )
+    centres = -b * (x_ends - x_mu) / (2 * c)
+    half = num_sigma / np.sqrt(2 * c)
+    return float(centres.min() - half), float(centres.max() + half)
+
+
+def _split_delays(
+    dm: float, chan_freqs: np.ndarray, tsamp: float, exact: bool = True
+) -> Tuple[np.ndarray, np.ndarray]:
+    """
+    Split each channel's dispersion delay into whole samples and a fraction.
+
+    Args:
+        dm: Dispersion Measure [pc/cm^3].
+
+        chan_freqs: Channel frequencies [MHz], in either order.
+
+        tsamp: Sampling time [second].
+
+        exact: If True, whole = floor(delay) and the fraction (0 to 1 sample)
+               is left for the pulse profile to carry. If False, the delays
+               are rounded to whole samples and the fractions are zero.
+
+    Returns:
+        Whole-sample delays (int), fractions [samples], both per channel and
+        measured from the highest frequency.
+    """
+    delays = calculate.dispersion_delays_samples(dm, chan_freqs, tsamp)
+    whole = np.floor(delays) if exact else np.round(delays)
+    fractions = delays - whole if exact else np.zeros_like(delays)
+    return whole.astype(np.int64), fractions
+
+
+def _sample_dispersed(
+    pulse_pdf: np.ndarray,
+    whole_delays: np.ndarray,
+    nsamp: int,
+    dtype: type,
+    rng: Union[np.random.Generator, int, None] = None,
+) -> np.ndarray:
+    """
+    Sample a 2D pulse pdf and delay each channel by whole samples.
+
+    Args:
+        pulse_pdf: Pulse pdf with time along axis 0, one column per channel,
+                   including any fractional-sample delays.
+
+        whole_delays: Whole-sample delay of each channel.
+
+        nsamp: Number of counts to draw.
+
+        dtype: Data type of the result.
+
+        rng: Random number generator: a numpy Generator, or a seed for
+             one (Optional). None uses numpy's global random state.
+
+    Returns:
+        Dispersed pulse, len(pulse_pdf) + max(whole_delays) samples long.
+    """
+    flat = pulse_pdf.ravel()
+    locations = arbitrary_array_cdf(
+        flat, locations=np.arange(len(flat)), num_samples=nsamp, rng=rng
+    )
+    locations = to_dtype(locations, dtype=int)
+    locations = np.unravel_index(locations, pulse_pdf.shape)
+    pulse_array = build_pulse(pulse_pdf.shape[0], pulse_pdf.shape[1], locations)
+    return calculate.shift_channels(pulse_array, whole_delays, dtype=dtype)
+
+
+def _expected_dispersed(
+    pulse_pdf: np.ndarray, whole_delays: np.ndarray, energy: float
+) -> np.ndarray:
+    """
+    The mean of _sample_dispersed: the pdf scaled to a total of energy and
+    delayed by whole samples.
+
+    Args:
+        pulse_pdf: Pulse pdf with time along axis 0, one column per channel,
+                   including any fractional-sample delays.
+
+        whole_delays: Whole-sample delay of each channel.
+
+        energy: Total of the returned pulse.
+
+    Returns:
+        Dispersed pulse as floats, the same shape as a sampled pulse.
+    """
+    pdf = np.clip(np.asarray(pulse_pdf, dtype=float), 0, None)
+    return calculate.shift_channels(energy * pdf / pdf.sum(), whole_delays)
 
 
 @dataclass
@@ -763,8 +974,18 @@ class SimpleGaussPulse:
         # the profiles are averaged over each sample instead
         sigma_time_samples = self.sigma_time / self.tsamp
         _check_widths(sigma_time_samples)
+        self._sigma_time_samples = sigma_time_samples
+        # each channel's dispersion delay: whole samples, applied when sampling,
+        # and the fraction of a sample, carried by the pulse profile
+        self.dispersion_shifts, self.dispersion_fractions = _split_delays(
+            self.dm, self.chan_freqs, self.tsamp
+        )
         self.gauss_width = int(np.ceil(8 * sigma_time_samples)) + 1
-        self.pulse_width = int(self.gauss_width + np.ceil(8 * max(self.tau, 0)))
+        self.pulse_width = int(
+            self.gauss_width
+            + np.ceil(SCATTER_TAIL * max(self.tau, 0))
+            + (1 if np.any(self.dispersion_fractions > 0) else 0)
+        )
         self.time_indices = np.arange(0, self.pulse_width)
         self.pulse_time_profile = gaussian_sample_average(
             self.time_indices, mu=4 * sigma_time_samples, sig=sigma_time_samples
@@ -804,7 +1025,40 @@ class SimpleGaussPulse:
         if self.bandpass is not None:
             self.pulse_freq_profile *= self.bandpass
 
-    def sample_pulse(self, nsamp: int, dtype: type = np.uint32) -> np.ndarray:
+    @property
+    def pulse_pdf(self) -> np.ndarray:
+        """
+        The pulse before whole-sample dispersion shifts: time along axis 0,
+        one column per channel.
+
+        It is the time profile times the frequency profile, except that each
+        channel's time profile is delayed by the fraction of a sample in its
+        dispersion delay, so the sampled pulse arrives at the exact delay.
+        """
+        times = self.time_indices[:, None].astype(float)
+        time_profiles = gaussian_sample_average(
+            times,
+            mu=4 * self._sigma_time_samples + self.dispersion_fractions[None, :],
+            sig=self._sigma_time_samples,
+        )
+        if self.tau > 0:
+            # one tail for every channel: the one at the middle channel
+            ref_freq = self.chan_freqs[len(self.chan_freqs) // 2]
+            time_profiles = apply_scatter_profile(
+                time_profiles,
+                chan_freqs=np.full(self.nchans, ref_freq),
+                ref_freq=ref_freq,
+                tau=self.tau,
+                axis=0,
+            )
+        return time_profiles * self.pulse_freq_profile[None, :]
+
+    def sample_pulse(
+        self,
+        nsamp: int,
+        dtype: type = np.uint32,
+        rng: Union[np.random.Generator, int, None] = None,
+    ) -> np.ndarray:
         """
         Sample the pulse with `nsamp` samples.
 
@@ -813,33 +1067,34 @@ class SimpleGaussPulse:
 
             dtype: Data type of the pulse (Optional).
 
+            rng: Random number generator: a numpy Generator, or a seed for
+                 one (Optional). None uses numpy's global random state.
+
         Returns:
-            2D ndarray with disperesed pulse.
+            2D ndarray with the dispersed pulse. Each channel arrives at its
+            exact dispersion delay after the highest frequency, to a fraction
+            of a sample, in either channel order.
         """
-
         logging.debug("Calculating %i locations.", nsamp)
-        time_locations = arbitrary_array_cdf(
-            self.pulse_time_profile, locations=self.time_indices, num_samples=nsamp
-        )
-        time_locations = to_dtype(time_locations, int)
-
-        freq_locations = arbitrary_array_cdf(
-            self.pulse_freq_profile, locations=self.chan_indices, num_samples=nsamp
-        )
-        freq_locations = to_dtype(freq_locations, dtype=int)
-
-        pulse_array = build_pulse(
-            self.pulse_width, self.nchans, (time_locations, freq_locations)
+        return _sample_dispersed(
+            self.pulse_pdf, self.dispersion_shifts, nsamp, dtype, rng=rng
         )
 
-        delay = delay_lost(dm=self.dm, chan_freqs=self.chan_freqs, tsamp=self.tsamp)
-        pulse_array_pad = np.zeros((self.pulse_width + delay, self.nchans), dtype=dtype)
-        pulse_array_pad[: self.pulse_width] = pulse_array
-        pulse_dispersed = dedisperse(
-            pulse_array_pad, dm=-self.dm, tsamp=self.tsamp, chan_freqs=self.chan_freqs
-        )
+    def expected_pulse(self, energy: float = 1.0) -> np.ndarray:
+        """
+        The dispersed pulse without photon noise: what sample_pulse(energy)
+        gives on average, with the same shape.
 
-        return pulse_dispersed
+        Use it to inject a pulse of known shape (scaled to a target S/N, say)
+        or as the noise-free truth for a sampled one.
+
+        Args:
+            energy: Total of the returned pulse (Optional).
+
+        Returns:
+            2D float ndarray with the dispersed pulse, summing to energy.
+        """
+        return _expected_dispersed(self.pulse_pdf, self.dispersion_shifts, energy)
 
 
 @dataclass
@@ -856,6 +1111,13 @@ class TwoDimensionalPulse:
         tsamp: sampling time of dynamic spectra [second].
 
         dm: Dispersion Measure [pc/cm^3].
+
+    Note:
+        Dispersion delays are rounded to whole samples here: the pdf is given
+        on the sample grid, and moving it by a fraction of a sample would
+        smooth it (linear interpolation adds up to 1/4 sample**2 of variance)
+        or ring (Fourier shifts). SimpleGaussPulse and GaussPulse build their
+        profiles analytically and place each channel at its exact delay.
     """
 
     pulse_pdf: np.ndarray
@@ -866,6 +1128,9 @@ class TwoDimensionalPulse:
     def __post_init__(self):
         self.pulse_width = len(self.pulse_pdf)
         self.nchans = self.chan_freqs.size
+        self.dispersion_shifts, self.dispersion_fractions = _split_delays(
+            self.dm, self.chan_freqs, self.tsamp, exact=False
+        )
 
     @property
     def pulse_center(self) -> int:
@@ -896,7 +1161,12 @@ class TwoDimensionalPulse:
             time_profile=self.pulse_pdf.mean(axis=1), boxcar_widths=boxcar_widths
         )
 
-    def sample_pulse(self, nsamp: int, dtype: type = np.uint32) -> np.ndarray:
+    def sample_pulse(
+        self,
+        nsamp: int,
+        dtype: type = np.uint32,
+        rng: Union[np.random.Generator, int, None] = None,
+    ) -> np.ndarray:
         """
         Sample the pulse with `nsamp` samples.
 
@@ -905,30 +1175,34 @@ class TwoDimensionalPulse:
 
             dtype: Data type of the pulse (Optional).
 
+            rng: Random number generator: a numpy Generator, or a seed for
+                 one (Optional). None uses numpy's global random state.
+
         Returns:
-            2D ndarray with disperesed pulse.
+            2D ndarray with the dispersed pulse, each channel delayed by its
+            dispersion delay after the highest frequency, rounded to a whole
+            sample (see the class note).
         """
         logging.debug("Calculating %i locations.", nsamp)
-
-        pulse_pdf_flat = self.pulse_pdf.flatten()
-        locations = arbitrary_array_cdf(
-            pulse_pdf_flat,
-            locations=np.arange(0, len(pulse_pdf_flat)),
-            num_samples=nsamp,
-        )
-        locations = to_dtype(locations, dtype=int)
-        locations = np.unravel_index(locations, self.pulse_pdf.shape)
-
-        pulse_array = build_pulse(self.pulse_width, self.nchans, locations)
-
-        delay = delay_lost(dm=self.dm, chan_freqs=self.chan_freqs, tsamp=self.tsamp)
-        pulse_array_pad = np.zeros((self.pulse_width + delay, self.nchans), dtype=dtype)
-        pulse_array_pad[: self.pulse_width] = pulse_array
-        pulse_dispersed = dedisperse(
-            pulse_array_pad, dm=-self.dm, tsamp=self.tsamp, chan_freqs=self.chan_freqs
+        return _sample_dispersed(
+            self.pulse_pdf, self.dispersion_shifts, nsamp, dtype, rng=rng
         )
 
-        return pulse_dispersed
+    def expected_pulse(self, energy: float = 1.0) -> np.ndarray:
+        """
+        The dispersed pulse without photon noise: what sample_pulse(energy)
+        gives on average, with the same shape.
+
+        Use it to inject a pulse of known shape (scaled to a target S/N, say)
+        or as the noise-free truth for a sampled one.
+
+        Args:
+            energy: Total of the returned pulse (Optional).
+
+        Returns:
+            2D float ndarray with the dispersed pulse, summing to energy.
+        """
+        return _expected_dispersed(self.pulse_pdf, self.dispersion_shifts, energy)
 
 
 @dataclass
@@ -973,8 +1247,10 @@ class GaussPulse:
         bandpass: Scale frequency structure with bandpass if
                   not None (Optional).
 
-        dm_interchan_smear: Interchannel DM smearing simulated by
-                            boxcar convolution (Optional).
+        dm_interchan_smear: Intra-channel DM smearing: each channel's profile
+                            is convolved with a unit-area boxcar as wide as
+                            the dispersion delay across the channel, not
+                            rounded to whole samples (Optional).
     """
 
     relative_intensities: Union[Sequence, float]
@@ -1065,14 +1341,16 @@ class GaussPulse:
         self.nchans = self.chan_freqs.size
 
         if self.dm_interchan_smear:
-            boxcar_widths = calculate.calculate_dm_boxcar_widths(
-                self.dm, self.tsamp, self.chan_freqs
-            )
-            dm_smear_boxcars, max_dm_boxcar = calculate.generate_boxcar_array(
-                boxcar_widths, return_max=True
+            # each channel's smearing [samples], not rounded: it is built into
+            # the profile, so smearing under a sample is kept too
+            self.dm_smear_samples = (
+                calculate.calculate_dm_widths(self.dm, channel_bw, self.chan_freqs)
+                / self.tsamp
             )
         else:
-            max_dm_boxcar = 0
+            self.dm_smear_samples = np.zeros(self.chan_freqs.size)
+        # half the boxcar reaches each side of the pulse
+        smear_half = np.ceil(self.dm_smear_samples.max() / 2)
 
         ref_freq = self.chan_freqs[len(self.chan_freqs) // 2]
         tau_max = (
@@ -1083,20 +1361,49 @@ class GaussPulse:
         sigmas_time_samples = self.sigma_times / self.tsamp
         _check_widths(sigmas_time_samples, sigmas_freq_samples)
         self.offsets = self.offsets / self.tsamp
-        gauss_widths = 8 * sigmas_time_samples
-        self.pulse_width = (
-            int(
-                np.ceil(
-                    gauss_widths[0]
-                    + gauss_widths[-1]
-                    + self.offsets.sum()
-                    + 8 * tau_max
-                    + 3 * (np.sin(self.pulse_thetas) * sigmas_freq_samples).argmax()
-                    + max_dm_boxcar
-                )
-            )
-            + 1
+        # each channel's dispersion delay: whole samples, applied when sampling,
+        # and the fraction of a sample, carried by the pulse profile
+        self.dispersion_shifts, self.dispersion_fractions = _split_delays(
+            self.dm, self.chan_freqs, self.tsamp
         )
+        gauss_widths = 8 * sigmas_time_samples
+        # a tilted component spreads in time across the band: find where each
+        # one starts and ends, so none is cut off at either end of the window
+        extents = np.array(
+            [
+                _tilted_time_extent(
+                    chan_indices.min(),
+                    chan_indices.max(),
+                    freq_center_indices[j],
+                    sigmas_freq_samples[j],
+                    sigmas_time_samples[j],
+                    self.pulse_thetas[j],
+                )
+                for j in range(self.relative_intensities.size)
+            ]
+        )
+        # the first component's centre, from the window start (4 sigma unless a
+        # tilted component would start before the window)
+        self._time_origin = (
+            max(gauss_widths[0] / 2, np.max(-extents[:, 0] - self.offsets)) + smear_half
+        )
+        fraction_sample = 1 if np.any(self.dispersion_fractions > 0) else 0
+        needed = (
+            np.max(self._time_origin + self.offsets + extents[:, 1])
+            + SCATTER_TAIL * tau_max
+            + smear_half
+        )
+        # the previous length, kept as a minimum so untilted pulses keep it
+        # (apart from the scattering tail, now SCATTER_TAIL tau long)
+        previous = np.ceil(
+            gauss_widths[0]
+            + gauss_widths[-1]
+            + self.offsets.sum()
+            + SCATTER_TAIL * tau_max
+            + 3 * (np.sin(self.pulse_thetas) * sigmas_freq_samples).argmax()
+            + 2 * smear_half
+        )
+        self.pulse_width = int(max(previous, np.ceil(needed))) + 1 + fraction_sample
         time_indices = np.arange(0, self.pulse_width)
         chan_indices, time_indices = np.meshgrid(chan_indices, time_indices)
 
@@ -1109,10 +1416,13 @@ class GaussPulse:
                 x=chan_indices,
                 y=time_indices,
                 x_mu=freq_center_indices[j],
-                y_mu=self.offsets[j] + gauss_widths[0] / 2,
+                y_mu=self.offsets[j]
+                + self._time_origin
+                + self.dispersion_fractions[None, :],
                 x_sig=sigmas_freq_samples[j],
                 y_sig=sigmas_time_samples[j],
                 theta=self.pulse_thetas[j],
+                smear=self.dm_smear_samples[None, :],
             )
 
         if self.tau > 0:
@@ -1142,15 +1452,12 @@ class GaussPulse:
         if self.bandpass is not None:
             self.pulse_pdf *= self.bandpass
 
-        if self.dm_interchan_smear and max_dm_boxcar > 1:
-            # only do the convoulution if the boxcar is bigger than one,
-            # otherwise convolvue_multi_boxcar cuts returns any empty
-            # because it trimes off excess, which there is none.
-            self.pulse_pdf = calculate.convolve_multi_boxcar(
-                self.pulse_pdf, dm_smear_boxcars
-            )
-
-    def sample_pulse(self, nsamp: int, dtype: type = np.uint32) -> np.ndarray:
+    def sample_pulse(
+        self,
+        nsamp: int,
+        dtype: type = np.uint32,
+        rng: Union[np.random.Generator, int, None] = None,
+    ) -> np.ndarray:
         """
         Sample the pulse with `nsamp` samples.
 
@@ -1159,30 +1466,34 @@ class GaussPulse:
 
             dtype: Data type of the pulse.
 
+            rng: Random number generator: a numpy Generator, or a seed for
+                 one (Optional). None uses numpy's global random state.
+
         Returns:
-            2D ndarray with disperesed pulse.
+            2D ndarray with the dispersed pulse. Each channel arrives at its
+            exact dispersion delay after the highest frequency, to a fraction
+            of a sample, in either channel order.
         """
         logging.debug("Calculating %i locations.", nsamp)
-
-        pulse_pdf_flat = self.pulse_pdf.flatten()
-        locations = arbitrary_array_cdf(
-            pulse_pdf_flat,
-            locations=np.arange(0, len(pulse_pdf_flat)),
-            num_samples=nsamp,
-        )
-        locations = to_dtype(locations, dtype=int)
-        locations = np.unravel_index(locations, self.pulse_pdf.shape)
-
-        pulse_array = build_pulse(self.pulse_width, self.nchans, locations)
-
-        delay = delay_lost(dm=self.dm, chan_freqs=self.chan_freqs, tsamp=self.tsamp)
-        pulse_array_pad = np.zeros((self.pulse_width + delay, self.nchans), dtype=dtype)
-        pulse_array_pad[: self.pulse_width] = pulse_array
-        pulse_dispersed = dedisperse(
-            pulse_array_pad, dm=-self.dm, tsamp=self.tsamp, chan_freqs=self.chan_freqs
+        return _sample_dispersed(
+            self.pulse_pdf, self.dispersion_shifts, nsamp, dtype, rng=rng
         )
 
-        return pulse_dispersed
+    def expected_pulse(self, energy: float = 1.0) -> np.ndarray:
+        """
+        The dispersed pulse without photon noise: what sample_pulse(energy)
+        gives on average, with the same shape.
+
+        Use it to inject a pulse of known shape (scaled to a target S/N, say)
+        or as the noise-free truth for a sampled one.
+
+        Args:
+            energy: Total of the returned pulse (Optional).
+
+        Returns:
+            2D float ndarray with the dispersed pulse, summing to energy.
+        """
+        return _expected_dispersed(self.pulse_pdf, self.dispersion_shifts, energy)
 
 
 def filter_weights(
@@ -1230,7 +1541,11 @@ def filter_weights(
 
 
 def dynamic_from_statistics(
-    medians: np.ndarray, stds: np.ndarray, dtype: np.dtype, nsamps: int = 2**16
+    medians: np.ndarray,
+    stds: np.ndarray,
+    dtype: np.dtype,
+    nsamps: int = 2**16,
+    rng: Union[np.random.Generator, int, None] = None,
 ) -> np.ndarray:
     """
     Make a dynamic spectra from statistics.
@@ -1244,11 +1559,14 @@ def dynamic_from_statistics(
 
         nsamps: Number of time samples (Optional).
 
+        rng: Random number generator: a numpy Generator, or a seed for
+             one (Optional). None uses numpy's global random state.
+
     Returns:
         2D array of randim numbers with the specified characteristics.
     """
     nchans = medians.shape[0]
-    clone = np.random.normal(size=nchans * nsamps)
+    clone = calculate.get_rng(rng).normal(size=nchans * nsamps)
     clone = clone.reshape(nsamps, nchans)
     clone *= stds
     clone += medians
@@ -1256,7 +1574,9 @@ def dynamic_from_statistics(
 
 
 def clone_spectra(
-    dynamic_spectra: np.ndarray, median_filter_length: int = 0
+    dynamic_spectra: np.ndarray,
+    median_filter_length: int = 0,
+    rng: Union[np.random.Generator, int, None] = None,
 ) -> np.ndarray:
     """
     Clone a section of dynamic spectra using Gaussian random numbers.
@@ -1266,6 +1586,9 @@ def clone_spectra(
 
         median_filter_lenght: Run the standard devaitions and medians
                               through a filter with this lenght (Optional).
+
+        rng: Random number generator: a numpy Generator, or a seed for
+             one (Optional). None uses numpy's global random state.
 
     Returns:
         Dynamic spectra that has simlar statstics as the given dynamic
@@ -1279,5 +1602,5 @@ def clone_spectra(
         stds = median_fitter(stds, chans_per_fit=median_filter_length)
         medians = median_fitter(medians, chans_per_fit=median_filter_length)
     return dynamic_from_statistics(
-        medians=medians, stds=stds, dtype=dtype, nsamps=nsamps
+        medians=medians, stds=stds, dtype=dtype, nsamps=nsamps, rng=rng
     )

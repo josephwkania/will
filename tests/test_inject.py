@@ -199,6 +199,29 @@ class TestInjectDistro:
         assert pulse_distro.dtype == yr_obj.your_header.dtype
         assert pulse_distro.shape == (NUM_SAMP, NCHANS)
 
+    def test_inject_distro_rng(self, create_fil):
+        """
+        A seed makes the injected file reproducible.
+        """
+        yr_obj = Your(create_fil[0])
+        kwargs = dict(
+            pulse_counts=self.powers,
+            start=0,
+            period=self.period,
+            gulp=NUM_SAMP,
+            out_fil=None,
+            clip_powers=True,
+        )
+        np.random.seed(1)
+        first = inject.inject_distribution_into_file(
+            yr_obj, self.simple_pulse, rng=5, **kwargs
+        )
+        np.random.seed(2)
+        second = inject.inject_distribution_into_file(
+            yr_obj, self.simple_pulse, rng=5, **kwargs
+        )
+        np.testing.assert_array_equal(first, second)
+
     def test_gulp_error(self, create_fil):
         """
         If the gulp is too small, raise an error

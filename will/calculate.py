@@ -39,7 +39,12 @@ def std_min_func(sigma: float, mu: float, std: float) -> float:
     return std**2 - (np.exp(sigma**2) - 1) * np.exp(2 * mu + sigma**2)
 
 
-def log_normal_from_stats(median: float, std: float, size: int) -> np.ndarray:
+def log_normal_from_stats(
+    median: float,
+    std: float,
+    size: int,
+    rng: Union[np.random.Generator, int, None] = None,
+) -> np.ndarray:
     """
     Make a lognormal distribution that has has a given median
     and standard deviation.
@@ -48,6 +53,9 @@ def log_normal_from_stats(median: float, std: float, size: int) -> np.ndarray:
         median: median of resulting distribution.
 
         std: Standard deviation of returned samples.
+
+        rng: Random number generator: a numpy Generator, or a seed for one.
+             None (default) uses numpy's global random state, as before.
 
     Returns:
         `size` numbers from the sampled from lognormal distribution.
@@ -63,7 +71,7 @@ def log_normal_from_stats(median: float, std: float, size: int) -> np.ndarray:
         warnings.simplefilter("error")
         sigma = optimize.fsolve(std_min_func, sigma_guess, args=(mu, std))[0]
     logging.debug("mu=%.2f, sigma=%.2f", mu, sigma)
-    normal_random = np.random.normal(size=size)
+    normal_random = get_rng(rng).normal(size=size)
     return np.exp(mu + sigma * normal_random)
 
 
@@ -155,13 +163,37 @@ def sort_subarrays(
     return array
 
 
+def get_rng(
+    rng: Union[np.random.Generator, int, None] = None,
+) -> Union[np.random.Generator, "np.random"]:
+    """
+    The random number source for will's functions.
+
+    Args:
+        rng: A numpy Generator (returned as is), a seed for a new one, or None
+             for numpy's global random state (np.random), as will always used.
+
+    Returns:
+        An object with uniform() and normal(): a Generator, or np.random.
+    """
+    if rng is None:
+        return np.random
+    if isinstance(rng, np.random.Generator):
+        return rng
+    return np.random.default_rng(rng)
+
+
 def calculate_dm_widths(
     dm: float, channel_width: float, chan_freqs: np.ndarray
 ) -> np.ndarray:
     """
-    Calculate the inter-channel DM smearing. This implements
+    Calculate the intra-channel DM smearing: the difference between the
+    dispersion delays at the bottom and the top edge of each channel.
+
+    To first order this is 8.3 us * DM * channel_width * (chan_freqs / 1 GHz)**-3,
     Burke-Spolaor & Bannister 2018 (https://arxiv.org/pdf/1407.0400.pdf)
-    Eqn 2 in seconds.
+    Eqn 2. The difference is taken exactly, with the same dispersion constant
+    as `dispersion_delays_samples`.
 
     Args:
         dm: The Dispersion Measure [pc/cm^3].
@@ -171,9 +203,68 @@ def calculate_dm_widths(
         chan_freqs: The channel frequencies [MHz].
 
     Returns:
-        inter-channel dm smearing in seconds.
+        Intra-channel dm smearing in seconds.
     """
-    return 8.3 / 10e6 * dm * channel_width * (1000 / chan_freqs) ** 3
+    half = np.abs(channel_width) / 2
+    freqs = np.asarray(chan_freqs, dtype=float)
+    return 4148808.0 / 1000 * dm * ((freqs - half) ** -2 - (freqs + half) ** -2)
+
+
+def dispersion_delays_samples(
+    dm: float, chan_freqs: np.ndarray, tsamp: float
+) -> np.ndarray:
+    """
+    Exact dispersion delay of each channel after the highest frequency.
+
+    Not rounded, unlike jess.dispersion.dedisperse, which shifts by whole
+    samples, and measured from the highest frequency whatever the channel
+    order (jess measures from chan_freqs[0]).
+
+    Args:
+        dm: Dispersion Measure [pc/cm^3].
+
+        chan_freqs: Channel frequencies [MHz], in either order.
+
+        tsamp: Sampling time [second].
+
+    Returns:
+        Delay of each channel [samples], zero at the highest frequency.
+    """
+    freqs = np.asarray(chan_freqs, dtype=float)
+    # same constant as jess.dispersion (4148808 / 1000 s MHz^2 cm^3 / pc)
+    return 4148808.0 / 1000 * dm * (freqs**-2 - freqs.max() ** -2) / tsamp
+
+
+def shift_channels(
+    array: np.ndarray, shifts: np.ndarray, dtype: Union[type, None] = None
+) -> np.ndarray:
+    """
+    Delay each channel by a whole number of samples, padding with zeros.
+
+    Args:
+        array: Pulse with time along axis 0 and one column per channel.
+
+        shifts: Non-negative whole-sample delay of each channel.
+
+        dtype: Data type of the result (Optional, default that of array).
+
+    Returns:
+        Array len(array) + max(shifts) samples long, channel i starting
+        shifts[i] samples later. Nothing wraps around.
+    """
+    shifts = np.asarray(shifts)
+    if shifts.size != array.shape[1]:
+        raise ValueError(f"{shifts.size} shifts for {array.shape[1]} channels")
+    if np.any(shifts < 0) or np.any(shifts != np.round(shifts)):
+        raise ValueError("Shifts must be non-negative whole numbers of samples")
+    shifts = shifts.astype(np.int64)
+    num_times = array.shape[0]
+    shifted = np.zeros(
+        (num_times + shifts.max(), array.shape[1]), dtype=dtype or array.dtype
+    )
+    for ichan, shift in enumerate(shifts):
+        shifted[shift : shift + num_times, ichan] = array[:, ichan]
+    return shifted
 
 
 def calculate_dm_boxcar_widths(
