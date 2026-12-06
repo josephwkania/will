@@ -258,12 +258,16 @@ def test_scatter_profile():
     )
 
 
-def _full_tail_mean(chan_freqs, ref_freq, tau):
+def _full_tail_mean(chan_freqs, ref_freq, tau, index=-4.0):
     """Mean delay (samples) of each channel's scattering kernel, with the tail
     kept to 60 tau, where cutting it changes the mean by less than 1e-24 tau."""
-    tau_nu = tau * (np.asarray(chan_freqs) / ref_freq) ** -4
+    tau_nu = tau * (np.asarray(chan_freqs) / ref_freq) ** index
     kernels = create.scatter_profile(
-        chan_freqs, ref_freq, tau, num_times=int(np.ceil(60 * tau_nu.max())) + 1
+        chan_freqs,
+        ref_freq,
+        tau,
+        num_times=int(np.ceil(60 * tau_nu.max())) + 1,
+        index=index,
     )
     return (kernels * np.arange(len(kernels))[:, None]).sum(axis=0)
 
@@ -370,6 +374,172 @@ def test_simple_pulse_scattering():
         rtol=0,
         atol=1e-4 * tau,
     )
+
+
+def test_scattering_times_index():
+    """
+    tau * (f / ref)**index, with index -4 unless given.
+    """
+    chans = np.linspace(1919.0, 960.0, 16)
+    np.testing.assert_allclose(
+        create.scattering_times(chans, 1000.0, 3.0), 3.0 * (chans / 1000.0) ** -4
+    )
+    np.testing.assert_allclose(
+        create.scattering_times(chans, 1000.0, 3.0, -4.4),
+        3.0 * (chans / 1000.0) ** -4.4,
+    )
+    with pytest.raises(ValueError):
+        create.scattering_times(chans, 0.0, 3.0)
+
+
+def _scattering_pulse_args(chan_freqs):
+    """A flat-spectrum, unscattered-in-frequency pulse for GaussPulse."""
+    return {
+        "relative_intensities": 1,
+        "sigma_times": 0.000512,
+        "sigma_freqs": 1e5,  # flat spectrum
+        "center_freqs": 1400.0,
+        "pulse_thetas": 0,
+        "offsets": 0,
+        "dm": 0,
+        "chan_freqs": chan_freqs,
+        "tsamp": 0.000256,
+        "spectral_index_alpha": 0,
+        "nscint": 0,
+        "phi": 0,
+    }
+
+
+def _simple_scattering_pulse_args(chan_freqs):
+    """The same for SimpleGaussPulse."""
+    return {
+        "sigma_time": 0.000512,
+        "sigma_freq": 100,
+        "center_freq": 1400,
+        "dm": 0,
+        "chan_freqs": chan_freqs,
+        "tsamp": 0.000256,
+        "spectral_index_alpha": 0,
+        "nscint": 0,
+        "phi": 0,
+    }
+
+
+def test_scattering_reference_default():
+    """
+    Without tau_ref_freq and scatter_index, pulses are exactly those with the
+    middle channel and -4 given explicitly.
+    """
+    chan_freqs = np.linspace(1919.0, 960.0, 64)
+    explicit = {"tau_ref_freq": chan_freqs[32], "scatter_index": -4.0}
+    common = _scattering_pulse_args(chan_freqs)
+    np.testing.assert_array_equal(
+        create.GaussPulse(tau=6.0, **common).pulse_pdf,
+        create.GaussPulse(tau=6.0, **common, **explicit).pulse_pdf,
+    )
+    common = _simple_scattering_pulse_args(chan_freqs)
+    np.testing.assert_array_equal(
+        create.SimpleGaussPulse(tau=6.0, **common).pulse_pdf,
+        create.SimpleGaussPulse(tau=6.0, **common, **explicit).pulse_pdf,
+    )
+
+
+@pytest.mark.parametrize("index", [-4.0, -4.4])
+@pytest.mark.parametrize("descending", [True, False])
+def test_gauss_pulse_tau_ref_freq(descending, index):
+    """
+    With tau_ref_freq, each channel is delayed by the full tail's mean for
+    tau * (f / tau_ref_freq)**scatter_index.
+    """
+    tau = 3.0
+    ref = 1000.0
+    chan_freqs = np.linspace(1919.0, 960.0, 64)
+    if not descending:
+        chan_freqs = chan_freqs[::-1].copy()
+    common = _scattering_pulse_args(chan_freqs)
+    scattered = create.GaussPulse(
+        tau=tau, tau_ref_freq=ref, scatter_index=index, **common
+    ).pulse_pdf
+    plain = create.GaussPulse(tau=0, **common).pulse_pdf
+    times = np.arange(scattered.shape[0])[:, None]
+
+    def centroid(pdf):
+        return (pdf * times[: len(pdf)]).sum(axis=0) / pdf.sum(axis=0)
+
+    tau_nu = tau * (chan_freqs / ref) ** index
+    delay = centroid(scattered) - centroid(plain)
+    assert np.all(
+        np.abs(delay - _full_tail_mean(chan_freqs, ref, tau, index)) <= 1e-4 * tau_nu
+    )
+
+
+def test_gauss_pulse_tau_ref_freq_channel_order():
+    """
+    With tau_ref_freq, a pulse does not depend on the channel order. Without
+    it, tau is the scattering time of the middle channel, chan_freqs[32],
+    which is a different frequency for ascending and descending channels.
+    """
+    chan_freqs = np.linspace(1919.0, 960.0, 64)
+
+    def pulse(freqs, **kwargs):
+        return create.GaussPulse(
+            tau=6.0, **_scattering_pulse_args(freqs), **kwargs
+        ).pulse_pdf
+
+    descending = pulse(chan_freqs, tau_ref_freq=1000.0)
+    ascending = pulse(chan_freqs[::-1].copy(), tau_ref_freq=1000.0)
+    np.testing.assert_allclose(ascending[:, ::-1], descending, rtol=0, atol=1e-12)
+
+    # without it the most scattered channel's tail, so even the window, differs
+    descending = pulse(chan_freqs)
+    ascending = pulse(chan_freqs[::-1].copy())
+    assert ascending.shape != descending.shape
+
+
+@pytest.mark.parametrize("index", [-4.0, -4.4])
+def test_simple_pulse_tau_ref_freq(index):
+    """
+    SimpleGaussPulse's one tail is the middle channel's,
+    tau * (chan_freqs[32] / tau_ref_freq)**scatter_index.
+    """
+    chan_freqs = np.linspace(1919.0, 960.0, 64)
+    common = _simple_scattering_pulse_args(chan_freqs)
+    tau = 30.0
+    ref = 1000.0
+    scattered = create.SimpleGaussPulse(
+        tau=tau, tau_ref_freq=ref, scatter_index=index, **common
+    ).pulse_time_profile
+    plain = create.SimpleGaussPulse(tau=0, **common).pulse_time_profile
+
+    def centroid(profile):
+        return (profile * np.arange(len(profile))).sum() / profile.sum()
+
+    mid = chan_freqs[32]
+    tau_mid = tau * (mid / ref) ** index
+    np.testing.assert_allclose(
+        centroid(scattered) - centroid(plain[: len(scattered)]),
+        _full_tail_mean([mid], ref, tau, index)[0],
+        rtol=0,
+        atol=1e-4 * tau_mid,
+    )
+
+
+@pytest.mark.parametrize("tau_ref_freq", [0.0, -1000.0])
+def test_tau_ref_freq_positive(tau_ref_freq):
+    """
+    A reference frequency that is not positive is refused.
+    """
+    chan_freqs = np.linspace(1919.0, 960.0, 64)
+    with pytest.raises(ValueError):
+        create.GaussPulse(
+            tau=6.0, tau_ref_freq=tau_ref_freq, **_scattering_pulse_args(chan_freqs)
+        )
+    with pytest.raises(ValueError):
+        create.SimpleGaussPulse(
+            tau=6.0,
+            tau_ref_freq=tau_ref_freq,
+            **_simple_scattering_pulse_args(chan_freqs),
+        )
 
 
 class TestOptimalBoxcarWidth:
