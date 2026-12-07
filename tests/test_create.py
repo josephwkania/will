@@ -542,6 +542,63 @@ def test_tau_ref_freq_positive(tau_ref_freq):
         )
 
 
+@pytest.mark.xfail(
+    strict=True,
+    reason="Known bug: scattering is a discrete convolution with a binned kernel, "
+    "whose mean delay is 1 / (2 sinh(1 / 2 tau)) samples, not tau",
+)
+@pytest.mark.parametrize("index", [-4.0, -4.4])
+def test_gauss_pulse_sub_sample_scattering_delay(index):
+    """
+    Scattering by an exponential tail delays a pulse's centroid by exactly tau,
+    whatever tau is. A pulse a few samples wide is smooth on the scale of a
+    sample, so the centroid of its sample averages is its true centroid, and
+    each channel's measured delay should be its tau_nu, to well under 1e-3
+    sample, also where tau_nu is under a sample.
+
+    L-band, 32 us samples, sigma 50 us (1.6 samples), tau 0.3 ms at 1 GHz:
+    tau_nu runs from 0.69 samples (index -4) or 0.53 (-4.4) at the top of the
+    band to 11 at the bottom. The scattering kernel puts the first half sample
+    of the tail at t = 0 and each later sample's flux at its centre, so the
+    delay comes out 1 / (2 sinh(1 / 2 tau_nu)): 8% short at the top of the band
+    with index -4, 13% with -4.4.
+    """
+    tsamp = 32e-6
+    chan_freqs = np.linspace(1918.1, 961.9, 256)
+    common = {
+        "relative_intensities": 1,
+        "sigma_times": 50e-6,
+        "sigma_freqs": 1e5,  # flat spectrum
+        "center_freqs": 1400.0,
+        "pulse_thetas": 0,
+        "offsets": 0,
+        "dm": 0,
+        "chan_freqs": chan_freqs,
+        "tsamp": tsamp,
+        "spectral_index_alpha": 0,
+        "nscint": 0,
+        "phi": 0,
+    }
+    tau = 0.3e-3 / tsamp
+    scattered = create.GaussPulse(
+        tau=tau, tau_ref_freq=1000.0, scatter_index=index, **common
+    ).pulse_pdf
+    plain = create.GaussPulse(tau=0, **common).pulse_pdf
+    times = np.arange(scattered.shape[0])[:, None]
+
+    def centroid(pdf):
+        return (pdf * times[: len(pdf)]).sum(axis=0) / pdf.sum(axis=0)
+
+    tau_nu = tau * (chan_freqs / 1000.0) ** index
+    delay = centroid(scattered) - centroid(plain)
+    error = delay / tau_nu - 1
+    worst = np.abs(error).argmax()
+    assert np.all(np.abs(delay - tau_nu) <= 1e-3 * np.maximum(tau_nu, 1)), (
+        f"delay {delay[worst]:.4f} samples for tau_nu {tau_nu[worst]:.4f} at "
+        f"{chan_freqs[worst]:.0f} MHz: {error[worst]:+.1%}"
+    )
+
+
 class TestOptimalBoxcarWidth:
     """
     Test the optimal boxcar width against square and
