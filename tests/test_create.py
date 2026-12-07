@@ -231,6 +231,75 @@ def test_scintillation():
     np.testing.assert_allclose(scint_array, np.ones(nchans))
 
 
+def _brute_exgauss(times, mu, sig, tau, smear):
+    """The sample-averaged, smeared Gaussian (skewed_gauss_sample_average,
+    tested on its own) delayed by u and summed over the exponential tail by
+    the midpoint rule: an independent check of the closed form."""
+    step = min(tau, 1.0) / 200
+    delays = (np.arange(int(40 * tau / step)) + 0.5) * step
+    weights = np.exp(-delays / tau)
+    weights /= weights.sum()
+    y = np.broadcast_to(times[None, :], (delays.size, times.size))
+    shifted = create.skewed_gauss_sample_average(
+        np.zeros_like(y), y, 0.0, mu + delays[:, None], 1e9, sig, 0.0, smear=smear
+    )
+    return weights @ shifted
+
+
+@pytest.mark.parametrize(
+    "sig, tau, smear",
+    [
+        (2.0, 0.3, 0.0),
+        (2.0, 6.0, 0.0),
+        (0.4, 0.7, 0.0),
+        (1.5, 0.5, 3.0),
+        (1.0, 4.0, 0.6),
+    ],
+)
+def test_exgauss_sample_average(sig, tau, smear):
+    """
+    exgauss_sample_average matches a fine-grid convolution, keeps the total,
+    and has centroid mu + tau and variance sig^2 + tau^2 + smear^2 / 12 + 1/12.
+    """
+    mu = 20.3
+    times = np.arange(0.0, mu + 40 * tau + 20)  # long enough for the whole tail
+    exact = create.exgauss_sample_average(times, mu, sig, tau, smear)
+    brute = _brute_exgauss(times, mu, sig, tau, smear)
+    np.testing.assert_allclose(exact, brute, rtol=0, atol=1e-5 * exact.max())
+    np.testing.assert_allclose(exact.sum(), sig * np.sqrt(2 * np.pi), rtol=1e-9)
+    mean = (exact * times).sum() / exact.sum()
+    var = (exact * (times - mean) ** 2).sum() / exact.sum()
+    # sample averages keep the centroid, and add 1/12 to the variance, of a
+    # pulse smooth on the scale of a sample
+    if sig >= 1:
+        np.testing.assert_allclose(mean, mu + tau, rtol=0, atol=1e-6)
+        np.testing.assert_allclose(
+            var, sig**2 + tau**2 + smear**2 / 12 + 1 / 12, rtol=1e-6
+        )
+
+
+def test_exgauss_sample_average_no_tail():
+    """
+    With tau = 0 it is gaussian_sample_average (or, smeared, the smeared
+    skewed_gauss_sample_average).
+    """
+    times = np.arange(0.0, 40.0)
+    np.testing.assert_allclose(
+        create.exgauss_sample_average(times, 12.3, 1.7, 0.0),
+        create.gaussian_sample_average(times, 12.3, 1.7),
+        rtol=0,
+        atol=1e-14,
+    )
+    x, y = np.meshgrid(np.arange(4.0), times)
+    np.testing.assert_allclose(
+        create.exgauss_sample_average(y, 12.3, 1.7, 0.0, 2.5),
+        create.skewed_gauss_sample_average(x, y, 1.5, 12.3, 1e9, 1.7, 0.0, smear=2.5)
+        / np.exp(-((x - 1.5) ** 2) / (2 * 1e18)),
+        rtol=0,
+        atol=1e-12,
+    )
+
+
 def test_scatter_profile():
     """
     One unit-area exponential kernel per channel, with a scattering time that
@@ -251,49 +320,60 @@ def test_scatter_profile():
     # after the first sample each kernel falls by exp(-1 / tau_nu) per sample
     np.testing.assert_allclose(-1 / np.log(kernels[2] / kernels[1]), tau_nu)
     np.testing.assert_allclose(-1 / np.log(kernels[6] / kernels[5]), tau_nu)
-    # the tail starts at t = 0, the centre of sample 0, which holds half a sample of it
+    # each sample holds the tail weighted by a triangle reaching the samples
+    # either side; the tail starts at t = 0, so sample 0 has half a triangle
+    step = 1 - np.exp(-1 / tau_nu)
     np.testing.assert_allclose(
-        kernels[0],
-        (1 - np.exp(-0.5 / tau_nu)) / (1 - np.exp(-(len(kernels) - 0.5) / tau_nu)),
+        kernels[1] / kernels[0], tau_nu * step**2 / (1 - tau_nu * step), rtol=1e-10
     )
 
 
-def _full_tail_mean(chan_freqs, ref_freq, tau, index=-4.0):
-    """Mean delay (samples) of each channel's scattering kernel, with the tail
-    kept to 60 tau, where cutting it changes the mean by less than 1e-24 tau."""
-    tau_nu = tau * (np.asarray(chan_freqs) / ref_freq) ** index
-    kernels = create.scatter_profile(
-        chan_freqs,
-        ref_freq,
-        tau,
-        num_times=int(np.ceil(60 * tau_nu.max())) + 1,
-        index=index,
-    )
-    return (kernels * np.arange(len(kernels))[:, None]).sum(axis=0)
-
-
-@pytest.mark.parametrize("tau", [2.0, 20.0, 200.0])
+@pytest.mark.parametrize("tau", [0.05, 0.3, 2.0, 20.0, 200.0])
 def test_scatter_profile_tail_mean(tau):
     """
-    The default kernel keeps enough of the tail that its mean delay is the full
-    tail's to 1e-5 of tau. A tail cut at 8 tau and renormalised is 0.27% early.
+    Each kernel's mean delay is its scattering time, to 1e-5 of it, also under
+    a sample: the triangle weights put the tail's flux where linear
+    interpolation would, and the default length keeps enough of the tail (a
+    tail cut at 8 tau and renormalised is 0.27% early).
     """
     chans = np.linspace(1919.0, 960.0, 16)
     ref = chans[0]
     kernels = create.scatter_profile(chans, ref, tau)
     mean = (kernels * np.arange(len(kernels))[:, None]).sum(axis=0)
     tau_nu = tau * (chans / ref) ** -4
-    assert np.all(np.abs(mean - _full_tail_mean(chans, ref, tau)) <= 1e-5 * tau_nu)
+    assert np.all(np.abs(mean - tau_nu) <= 1e-5 * tau_nu)
+
+
+@pytest.mark.parametrize("tau", [0.2, 0.7, 3.0])
+def test_apply_scatter_profile_delay(tau):
+    """
+    Scattering a sampled pulse with apply_scatter_profile delays it by tau,
+    also when tau is under a sample.
+    """
+    times = np.arange(200.0)
+    profile = create.gaussian_sample_average(times, mu=60.3, sig=2.0)
+    scattered = create.apply_scatter_profile(profile, np.array([1000.0]), 1000.0, tau)
+
+    def centroid(p):
+        return (p * times).sum() / p.sum()
+
+    np.testing.assert_allclose(
+        centroid(scattered) - centroid(profile), tau, rtol=0, atol=1e-6
+    )
 
 
 def test_scatter_profile_short_tau():
     """
-    A scattering time much shorter than a sample leaves the pulse in place,
-    and tau=0 gives a delta function.
+    A scattering time much shorter than a sample leaves almost all the pulse in
+    place and moves tau of it one sample later, delaying it by tau; tau=0
+    gives a delta function.
     """
     chans = np.linspace(1400, 960, 8)
     short = create.scatter_profile(chans, chans[4], 1e-3)
-    np.testing.assert_allclose(short[0], 1)
+    tau_nu = 1e-3 * (chans / chans[4]) ** -4
+    assert short.shape == (2, chans.size)
+    np.testing.assert_allclose(short[1], tau_nu, rtol=1e-12)
+    np.testing.assert_allclose(short[0], 1 - tau_nu, rtol=1e-12)
     none = create.scatter_profile(chans, chans[4], 0)
     assert none.shape == (1, chans.size)
     np.testing.assert_allclose(none, 1)
@@ -334,11 +414,8 @@ def test_gauss_pulse_scattering_per_channel(descending):
     ref = chan_freqs[nchans // 2]
     tau_nu = tau * (chan_freqs / ref) ** -4
     delay = centroid(scattered) - centroid(plain)
-    np.testing.assert_allclose(delay, tau_nu, rtol=0.02, atol=0.05)
-    # and exactly the full tail's mean delay: none of it is cut off
-    assert np.all(
-        np.abs(delay - _full_tail_mean(chan_freqs, ref, tau)) <= 1e-4 * tau_nu
-    )
+    # exactly: the profile is built analytically and none of the tail is cut off
+    assert np.all(np.abs(delay - tau_nu) <= 1e-4 * np.maximum(tau_nu, 1))
     energy_ratio = scattered.sum(axis=0) / plain.sum(axis=0)
     np.testing.assert_allclose(energy_ratio, energy_ratio.mean(), rtol=1e-3)
 
@@ -365,14 +442,9 @@ def test_simple_pulse_scattering():
     def centroid(profile):
         return (profile * np.arange(len(profile))).sum() / profile.sum()
 
-    np.testing.assert_allclose(centroid(scattered) - centroid(plain), tau, rtol=0.02)
-    # and exactly the full tail's mean delay: none of it is cut off
-    ref = common["chan_freqs"][32]
+    # exactly: the profile is built analytically and none of the tail is cut off
     np.testing.assert_allclose(
-        centroid(scattered) - centroid(plain),
-        _full_tail_mean([ref], ref, tau)[0],
-        rtol=0,
-        atol=1e-4 * tau,
+        centroid(scattered) - centroid(plain), tau, rtol=0, atol=1e-4 * tau
     )
 
 
@@ -468,9 +540,7 @@ def test_gauss_pulse_tau_ref_freq(descending, index):
 
     tau_nu = tau * (chan_freqs / ref) ** index
     delay = centroid(scattered) - centroid(plain)
-    assert np.all(
-        np.abs(delay - _full_tail_mean(chan_freqs, ref, tau, index)) <= 1e-4 * tau_nu
-    )
+    assert np.all(np.abs(delay - tau_nu) <= 1e-4 * np.maximum(tau_nu, 1))
 
 
 def test_gauss_pulse_tau_ref_freq_channel_order():
@@ -518,7 +588,7 @@ def test_simple_pulse_tau_ref_freq(index):
     tau_mid = tau * (mid / ref) ** index
     np.testing.assert_allclose(
         centroid(scattered) - centroid(plain[: len(scattered)]),
-        _full_tail_mean([mid], ref, tau, index)[0],
+        tau_mid,
         rtol=0,
         atol=1e-4 * tau_mid,
     )
@@ -542,11 +612,6 @@ def test_tau_ref_freq_positive(tau_ref_freq):
         )
 
 
-@pytest.mark.xfail(
-    strict=True,
-    reason="Known bug: scattering is a discrete convolution with a binned kernel, "
-    "whose mean delay is 1 / (2 sinh(1 / 2 tau)) samples, not tau",
-)
 @pytest.mark.parametrize("index", [-4.0, -4.4])
 def test_gauss_pulse_sub_sample_scattering_delay(index):
     """
