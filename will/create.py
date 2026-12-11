@@ -15,10 +15,14 @@ from scipy import integrate, interpolate, ndimage, signal, special, stats
 
 from . import calculate
 
-# Scattering times of tail kept in a pulse's window. A tail cut at L tau and
-# renormalised to unit area has its mean moved earlier by
-# tau * L * exp(-L) / (1 - exp(-L)): 0.27% of tau at L = 8, 5e-6 of tau at 15.
+# Scattering times of tail kept in a pulse's window and in scatter_profile's
+# kernels. A tail cut at L tau loses exp(-L) of its flux (3e-7 at 15), and its
+# mean, over what is kept, moves earlier by tau * L * exp(-L) / (1 - exp(-L)):
+# 0.27% of tau at L = 8, 5e-6 of tau at 15.
 SCATTER_TAIL = 15
+# Default power of frequency the scattering time scales with (thin screen,
+# Gaussian density fluctuations); a Kolmogorov spectrum gives -4.4.
+SCATTER_INDEX = -4.0
 
 
 # pylint: disable=invalid-name
@@ -135,6 +139,7 @@ def skewed_gauss_sample_average(
     y_sig: float,
     theta: float,
     smear: Union[float, np.ndarray] = 0.0,
+    tau: Union[float, np.ndarray] = 0.0,
 ) -> np.ndarray:
     """
     The 2D Gaussian of `skewed_gauss` averaged over unit-width samples in y.
@@ -149,6 +154,10 @@ def skewed_gauss_sample_average(
     smear samples wide, centred on it (intra-channel dispersion smearing). This
     is also exact for any width, including widths under a sample: it adds
     smear**2 / 12 to the variance in y and keeps the total and the centre.
+
+    With tau > 0 it is also convolved with a one-sided exponential tail
+    exp(-y / tau) / tau (scattering), exactly (exgauss_sample_average): this
+    moves the centre in y by tau and keeps the total.
 
     Args:
         x: Horizontal Domain from np.meshgrid.
@@ -168,6 +177,9 @@ def skewed_gauss_sample_average(
         smear: Width of the boxcar in y [samples], scalar or broadcastable
                against x and y, e.g. one per channel (Optional).
 
+        tau: Scattering time in y [samples], scalar or broadcastable against
+             x and y, e.g. one per channel (Optional).
+
     Returns:
         2D Gaussian with amplitude one (before smearing), averaged over each
         y sample.
@@ -186,6 +198,11 @@ def skewed_gauss_sample_average(
     y_center = y_mu - b * xdiff / (2 * c)
     amplitude = np.exp(-(a - b**2 / (4 * c)) * xdiff**2)
     root_c = np.sqrt(c)
+    if np.any(np.asarray(tau) > 0):
+        # at each x, a 1D Gaussian in y with sigma 1 / sqrt(2c)
+        return amplitude * exgauss_sample_average(
+            y, y_center, 1 / (np.sqrt(2) * root_c), tau, smear
+        )
     z_upper = root_c * (y + 0.5 - y_center)
     z_lower = root_c * (y - 0.5 - y_center)
     sample_sum = special.erf(z_upper) - special.erf(z_lower)
@@ -228,6 +245,134 @@ def _erf_antiderivative_sum(
     linear = np.abs(z_a) - np.abs(z_b) - np.abs(z_c) + np.abs(z_d)
     linear = np.where((z_d >= 0) | (z_a <= 0), 0.0, linear)
     return linear + decaying(z_a) - decaying(z_b) - decaying(z_c) + decaying(z_d)
+
+
+def _exgauss_cdf(z: np.ndarray, r: np.ndarray) -> np.ndarray:
+    """
+    CDF of a unit Gaussian convolved with a one-sided exponential tail of
+    scale 1 / r, at z (both in units of the Gaussian's sigma; r = sigma / tau,
+    np.inf for no tail):
+
+        Phi(z) - exp(r**2 / 2 - r z) Phi(z - r).
+
+    The second term is written with erfcx, so it neither overflows for long
+    tails (small r) nor loses precision for short ones (large r).
+    """
+    x = (r - z) / np.sqrt(2)
+    gauss = np.exp(-0.5 * z * z)
+    with np.errstate(over="ignore", invalid="ignore"):
+        late = 0.5 * gauss * special.erfcx(np.maximum(x, 0))
+        early = np.exp(r * (0.5 * r - z)) - 0.5 * gauss * special.erfcx(
+            np.maximum(-x, 0)
+        )
+    return special.ndtr(z) - np.where(x >= 0, late, early)
+
+
+def _exgauss_antiderivative_sum(
+    z_a: np.ndarray, z_b: np.ndarray, z_c: np.ndarray, z_d: np.ndarray, r: np.ndarray
+) -> np.ndarray:
+    """
+    A(z_a) - A(z_b) - A(z_c) + A(z_d) for A, the antiderivative of
+    _exgauss_cdf in z, with z_a the largest and z_d the smallest.
+
+    A(z) = z Phi(z) + phi(z) - F(z) / r, with F = _exgauss_cdf: the
+    derivative of exp(r**2 / 2 - r z) Phi(z - r) is r times itself minus
+    phi(z), so its integral is (Phi - F) / r. z Phi(z) + phi(z) is
+    max(z, 0) plus a part that decays in both tails; the max(z, 0) terms
+    cancel exactly when all four have the same sign, so they are left out
+    there, keeping the far tails accurate.
+    """
+
+    def decaying(z):
+        abs_z = np.abs(z)
+        return np.exp(-0.5 * z * z) / np.sqrt(2 * np.pi) - abs_z * special.ndtr(-abs_z)
+
+    linear = (
+        np.maximum(z_a, 0)
+        - np.maximum(z_b, 0)
+        - np.maximum(z_c, 0)
+        + np.maximum(z_d, 0)
+    )
+    linear = np.where((z_d >= 0) | (z_a <= 0), 0.0, linear)
+    tail = (
+        _exgauss_cdf(z_a, r)
+        - _exgauss_cdf(z_b, r)
+        - _exgauss_cdf(z_c, r)
+        + _exgauss_cdf(z_d, r)
+    )
+    return (
+        linear
+        + decaying(z_a)
+        - decaying(z_b)
+        - decaying(z_c)
+        + decaying(z_d)
+        - tail / r
+    )
+
+
+def exgauss_sample_average(
+    domain: np.ndarray,
+    mu: Union[float, np.ndarray],
+    sig: float,
+    tau: Union[float, np.ndarray],
+    smear: Union[float, np.ndarray] = 0.0,
+) -> np.ndarray:
+    """
+    A scattered Gaussian averaged over unit-width samples: the Gaussian of
+    `gaussian` convolved with a unit-area boxcar smear samples wide
+    (intra-channel dispersion smearing, optional) and with a one-sided
+    exponential tail exp(-t / tau) / tau (scattering), then averaged over each
+    sample (sample n covers n - 1/2 to n + 1/2).
+
+    Exact for any widths, including those under a sample: the total is
+    sig * sqrt(2 pi), as for `gaussian_sample_average`, the centroid is
+    mu + tau, and the variance sig**2 + tau**2 + smear**2 / 12 (plus 1/12 from
+    the sample averaging). A discrete convolution of sampled profiles gets the
+    delay of a tail under a sample wrong.
+
+    Args:
+        domain: Sample positions.
+
+        mu: Centre of the Gaussian, need not be a whole sample.
+
+        sig: Width of the Gaussian [samples].
+
+        tau: Scattering time [samples], scalar or broadcastable against
+             domain, e.g. one per channel; 0 for no tail.
+
+        smear: Width of the boxcar [samples], scalar or broadcastable
+               (Optional).
+
+    Returns:
+        Average of the amplitude-one Gaussian, smeared and scattered, over
+        each sample.
+    """
+    _check_widths(sig)
+    tau = np.asarray(tau, dtype=float)
+    smear = np.asarray(smear, dtype=float)
+    if np.any(tau < 0):
+        raise ValueError(f"Scattering times must be non-negative, got {tau}")
+    if np.any(smear < 0):
+        raise ValueError(f"Smearing widths must be non-negative, got {smear}")
+    r = np.where(tau > 0, sig / np.where(tau > 0, tau, 1.0), np.inf)
+    z_upper = (domain + 0.5 - mu) / sig
+    z_lower = (domain - 0.5 - mu) / sig
+    sample_sum = _exgauss_cdf(z_upper, r) - _exgauss_cdf(z_lower, r)
+    # half the boxcar in units of sig; below 1e-4 the smearing changes the
+    # variance by under 1e-8 sig^2 and the exact formula loses precision
+    half = smear / (2 * sig)
+    smeared = half > 1e-4
+    if np.any(smeared):
+        safe_half = np.where(smeared, half, 1.0)
+        boxcar_sum = _exgauss_antiderivative_sum(
+            z_upper + safe_half,
+            z_upper - safe_half,
+            z_lower + safe_half,
+            z_lower - safe_half,
+            r,
+        ) / (2 * safe_half)
+        sample_sum = np.where(smeared, boxcar_sum, sample_sum)
+    return sig * np.sqrt(2 * np.pi) * np.maximum(sample_sum, 0)
 
 
 def pulse_with_tail(times: np.ndarray, tau: float = 50) -> np.ndarray:
@@ -597,10 +742,13 @@ def scintillation(
 
 
 def scattering_times(
-    chan_freqs: np.ndarray, ref_freq: float, tau: float = 1.0
+    chan_freqs: np.ndarray,
+    ref_freq: float,
+    tau: float = 1.0,
+    index: float = SCATTER_INDEX,
 ) -> np.ndarray:
     """
-    Scattering time of each channel, tau * (chan_freqs / ref_freq)**-4.
+    Scattering time of each channel, tau * (chan_freqs / ref_freq)**index.
 
     Args:
         chan_freqs: Channel frequencies [MHz].
@@ -609,10 +757,15 @@ def scattering_times(
 
         tau: Scattering time at ref_freq [samples] (Optional).
 
+        index: Power of frequency the scattering time scales with (Optional).
+               -4 by default; -4.4 for a Kolmogorov spectrum of turbulence.
+
     Returns:
         Scattering time of each channel [samples].
     """
-    return tau * (np.asarray(chan_freqs, dtype=float) / ref_freq) ** -4.0
+    if not ref_freq > 0:
+        raise ValueError(f"ref_freq must be positive, got {ref_freq}")
+    return tau * (np.asarray(chan_freqs, dtype=float) / ref_freq) ** float(index)
 
 
 def scatter_profile(
@@ -620,16 +773,26 @@ def scatter_profile(
     ref_freq: float,
     tau: float = 1.0,
     num_times: Union[int, None] = None,
+    index: float = SCATTER_INDEX,
 ) -> np.ndarray:
     """
     Exponential scattering kernels, one per channel.
 
-    The scattering time scales as frequency**-4: channel i has the kernel
-    exp(-t / tau_i) / tau_i with tau_i = tau * (chan_freqs[i] / ref_freq)**-4,
-    starting at t = 0. Each kernel is integrated over the time samples
-    (sample n covers n - 1/2 to n + 1/2), so it stays correct when tau_i is
-    shorter than a sample, and has unit area, so scattering keeps each
-    channel's energy.
+    The scattering time scales as frequency**index: channel i has the kernel
+    exp(-t / tau_i) / tau_i with tau_i = tau * (chan_freqs[i] / ref_freq)**index,
+    starting at t = 0. Sample n of a kernel holds the tail weighted by a
+    triangle that peaks at n and reaches zero at n - 1 and n + 1: the tail's
+    flux at a time between two samples is shared between them in proportion
+    to how near it is, as when a sampled pulse is shifted by a fraction of a
+    sample by linear interpolation. So the kernel's mean delay is exactly
+    tau_i, also when tau_i is under a sample, and convolving a sampled pulse
+    with it delays the pulse by tau_i. Each kernel has unit area, so
+    scattering keeps each channel's energy.
+
+    Convolving with these kernels widens a pulse by a little more than the
+    tail does: by up to a quarter sample squared in variance. GaussPulse and
+    SimpleGaussPulse do not use them; they build the scattered pulse exactly
+    (exgauss_sample_average).
 
     Args:
         chan_freqs: Channel frequencies [MHz].
@@ -644,6 +807,8 @@ def scatter_profile(
                    to unit area, which moves its mean earlier (see
                    SCATTER_TAIL).
 
+        index: Power of frequency the scattering time scales with (Optional).
+
     Return:
         Kernels with shape (num_times, len(chan_freqs)).
 
@@ -652,17 +817,21 @@ def scatter_profile(
         https://github.com/liamconnor/injectfrb/blob/a4dd5f22438ba7bdfaa2eb792eb54736cde53fed/injectfrb/simulate_frb.py#L111
         that mixed the channel and time axes, so every channel got the same tail.
     """
-    tau_nu = scattering_times(np.atleast_1d(chan_freqs), ref_freq, tau)
+    tau_nu = scattering_times(np.atleast_1d(chan_freqs), ref_freq, tau, index)
     if num_times is None:
         num_times = int(np.ceil(SCATTER_TAIL * max(tau_nu.max(), 0))) + 1
     if tau <= 0:
         kernels = np.zeros((num_times, tau_nu.size))
         kernels[0] = 1
         return kernels
-    edges = np.arange(num_times)[:, None]
-    upper = np.exp(-np.clip(edges - 0.5, 0, None) / tau_nu)
-    lower = np.exp(-(edges + 0.5) / tau_nu)
-    kernels = upper - lower
+    samples = np.arange(num_times)[:, None]
+    # integral of the tail times the triangle about each sample: for n >= 1,
+    # tau (exp(-(n - 1) / tau) - 2 exp(-n / tau) + exp(-(n + 1) / tau)),
+    # written so it neither overflows for short tails nor cancels for long ones
+    step = np.expm1(-1 / tau_nu)
+    kernels = tau_nu * np.exp(-np.clip(samples - 1, 0, None) / tau_nu) * step**2
+    # sample 0 has only the half triangle after t = 0
+    kernels[0] = 1 + tau_nu * step
     return kernels / kernels.sum(axis=0)
 
 
@@ -672,6 +841,7 @@ def apply_scatter_profile(
     ref_freq: float,
     tau: float = 1.0,
     axis: Union[None, int] = None,
+    index: float = SCATTER_INDEX,
 ) -> np.ndarray:
     """
     Scatter a pulse with an exponential tail.
@@ -688,16 +858,20 @@ def apply_scatter_profile(
 
         axis: None for a 1D profile, scattered with the tail at ref_freq;
               0 for a 2D pulse, each channel scattered with its own tail,
-              tau * (chan_freqs / ref_freq)**-4 (Optional).
+              tau * (chan_freqs / ref_freq)**index (Optional).
+
+        index: Power of frequency the scattering time scales with (Optional).
 
     Return:
         Scattered pulse, scaled to a maximum of one.
     """
     num_times = len(time_profile)
     if axis is None:
-        kernel = scatter_profile(np.array([ref_freq]), ref_freq, tau, num_times)[:, 0]
+        kernel = scatter_profile(np.array([ref_freq]), ref_freq, tau, num_times, index)[
+            :, 0
+        ]
     elif axis == 0:
-        kernel = scatter_profile(chan_freqs, ref_freq, tau, num_times)
+        kernel = scatter_profile(chan_freqs, ref_freq, tau, num_times, index)
     else:
         raise NotImplementedError(f"{axis=} is not implemented!")
 
@@ -880,6 +1054,20 @@ def _expected_dispersed(
     return calculate.shift_channels(energy * pdf / pdf.sum(), whole_delays)
 
 
+def _scattering_reference(
+    chan_freqs: np.ndarray, tau_ref_freq: Union[float, None]
+) -> float:
+    """
+    The frequency at which a pulse's tau is its scattering time [MHz]:
+    tau_ref_freq if given, else the middle channel, chan_freqs[nchans // 2].
+    """
+    if tau_ref_freq is None:
+        return float(chan_freqs[len(chan_freqs) // 2])
+    if not tau_ref_freq > 0:
+        raise ValueError(f"tau_ref_freq must be positive, got {tau_ref_freq}")
+    return float(tau_ref_freq)
+
+
 @dataclass
 class SimpleGaussPulse:
     """
@@ -893,10 +1081,12 @@ class SimpleGaussPulse:
 
         dm: Dispersion Measure [pc/cm^3].
 
-        tau: Scattering time [samples]. Time and frequency are independent
-             in this class, so every channel gets the same exponential tail,
-             the one at the middle channel's frequency. Use GaussPulse for a
-             tail that grows as frequency**-4.
+        tau: Scattering time [samples] at tau_ref_freq. For a scattering
+             time t in seconds, tau = t / tsamp. Time and frequency are
+             independent in this class, so every channel gets the same
+             exponential tail, the one at the middle channel's frequency,
+             chan_freqs[nchans // 2]. Use GaussPulse for a tail that grows
+             towards low frequencies.
 
         sigma_freq: Frequency Sigma [MHz].
 
@@ -914,6 +1104,15 @@ class SimpleGaussPulse:
 
         bandpass: Scale frequency structure with bandpass if
                    not None (Optional).
+
+        tau_ref_freq: Frequency at which the scattering time is tau [MHz]
+                      (Optional). Default: the middle channel's frequency,
+                      chan_freqs[nchans // 2]. Give it (1000 for the usual
+                      tau at 1 GHz) to make tau independent of the channels.
+
+        scatter_index: Power of frequency the scattering time scales with
+                       (Optional). -4 by default; -4.4 for Kolmogorov
+                       turbulence.
     """
 
     sigma_time: float
@@ -927,6 +1126,8 @@ class SimpleGaussPulse:
     nscint: int
     phi: float
     bandpass: Union[np.ndarray, None] = None
+    tau_ref_freq: Union[float, None] = None
+    scatter_index: float = SCATTER_INDEX
 
     def __post_init__(self):
         """
@@ -980,22 +1181,34 @@ class SimpleGaussPulse:
         self.dispersion_shifts, self.dispersion_fractions = _split_delays(
             self.dm, self.chan_freqs, self.tsamp
         )
+        # the one tail every channel gets: the middle channel's
+        self._tail_freq = float(self.chan_freqs[len(self.chan_freqs) // 2])
+        self._tail_tau = float(
+            scattering_times(
+                self._tail_freq,
+                _scattering_reference(self.chan_freqs, self.tau_ref_freq),
+                self.tau,
+                self.scatter_index,
+            )
+        )
         self.gauss_width = int(np.ceil(8 * sigma_time_samples)) + 1
         self.pulse_width = int(
             self.gauss_width
-            + np.ceil(SCATTER_TAIL * max(self.tau, 0))
+            + np.ceil(SCATTER_TAIL * max(self._tail_tau, 0))
             + (1 if np.any(self.dispersion_fractions > 0) else 0)
         )
         self.time_indices = np.arange(0, self.pulse_width)
-        self.pulse_time_profile = gaussian_sample_average(
-            self.time_indices, mu=4 * sigma_time_samples, sig=sigma_time_samples
-        )
         if self.tau > 0:
-            self.pulse_time_profile = apply_scatter_profile(
-                self.pulse_time_profile,
-                chan_freqs=self.chan_freqs,
-                ref_freq=self.chan_freqs[len(self.chan_freqs) // 2],
-                tau=self.tau,
+            self.pulse_time_profile = exgauss_sample_average(
+                self.time_indices,
+                mu=4 * sigma_time_samples,
+                sig=sigma_time_samples,
+                tau=self._tail_tau,
+            )
+            self.pulse_time_profile /= self.pulse_time_profile.max()
+        else:
+            self.pulse_time_profile = gaussian_sample_average(
+                self.time_indices, mu=4 * sigma_time_samples, sig=sigma_time_samples
             )
         # offset_to_pulse_max = pulse_time_profile.argmax()
 
@@ -1036,20 +1249,16 @@ class SimpleGaussPulse:
         dispersion delay, so the sampled pulse arrives at the exact delay.
         """
         times = self.time_indices[:, None].astype(float)
-        time_profiles = gaussian_sample_average(
-            times,
-            mu=4 * self._sigma_time_samples + self.dispersion_fractions[None, :],
-            sig=self._sigma_time_samples,
-        )
+        centres = 4 * self._sigma_time_samples + self.dispersion_fractions[None, :]
         if self.tau > 0:
             # one tail for every channel: the one at the middle channel
-            ref_freq = self.chan_freqs[len(self.chan_freqs) // 2]
-            time_profiles = apply_scatter_profile(
-                time_profiles,
-                chan_freqs=np.full(self.nchans, ref_freq),
-                ref_freq=ref_freq,
-                tau=self.tau,
-                axis=0,
+            time_profiles = exgauss_sample_average(
+                times, mu=centres, sig=self._sigma_time_samples, tau=self._tail_tau
+            )
+            time_profiles /= time_profiles.max()
+        else:
+            time_profiles = gaussian_sample_average(
+                times, mu=centres, sig=self._sigma_time_samples
             )
         return time_profiles * self.pulse_freq_profile[None, :]
 
@@ -1232,9 +1441,10 @@ class GaussPulse:
 
         dm: Dispersion Measure [pc/cm^3].
 
-        tau: Scattering time [samples] at the frequency of the middle
-             channel, chan_freqs[len(chan_freqs) // 2]. Each channel gets an
-             exponential tail with tau * (frequency / that frequency)**-4.
+        tau: Scattering time [samples] at tau_ref_freq. For a scattering
+             time t in seconds, tau = t / tsamp. Each channel gets an
+             exponential tail with
+             tau * (frequency / tau_ref_freq)**scatter_index.
 
         tsamp: Sampling time of dynamic spectra in second.
 
@@ -1251,6 +1461,16 @@ class GaussPulse:
                             is convolved with a unit-area boxcar as wide as
                             the dispersion delay across the channel, not
                             rounded to whole samples (Optional).
+
+        tau_ref_freq: Frequency at which the scattering time is tau [MHz]
+                      (Optional). Default: the middle channel's frequency,
+                      chan_freqs[nchans // 2], which depends on the number
+                      and order of the channels. Give it (1000 for the usual
+                      tau at 1 GHz) to make tau independent of the channels.
+
+        scatter_index: Power of frequency the scattering time scales with
+                       (Optional). -4 by default; -4.4 for Kolmogorov
+                       turbulence.
     """
 
     relative_intensities: Union[Sequence, float]
@@ -1268,6 +1488,8 @@ class GaussPulse:
     phi: float
     bandpass: Union[np.ndarray, None] = None
     dm_interchan_smear: bool = False
+    tau_ref_freq: Union[float, None] = None
+    scatter_index: float = SCATTER_INDEX
 
     def __post_init__(self):
         """
@@ -1352,12 +1574,14 @@ class GaussPulse:
         # half the boxcar reaches each side of the pulse
         smear_half = np.ceil(self.dm_smear_samples.max() / 2)
 
-        ref_freq = self.chan_freqs[len(self.chan_freqs) // 2]
-        tau_max = (
-            scattering_times(self.chan_freqs, ref_freq, self.tau).max()
+        ref_freq = _scattering_reference(self.chan_freqs, self.tau_ref_freq)
+        # each channel's scattering time [samples]
+        tau_nu = (
+            scattering_times(self.chan_freqs, ref_freq, self.tau, self.scatter_index)
             if self.tau > 0
-            else 0
+            else np.zeros(self.chan_freqs.size)
         )
+        tau_max = tau_nu.max()
         sigmas_time_samples = self.sigma_times / self.tsamp
         _check_widths(sigmas_time_samples, sigmas_freq_samples)
         self.offsets = self.offsets / self.tsamp
@@ -1423,16 +1647,10 @@ class GaussPulse:
                 y_sig=sigmas_time_samples[j],
                 theta=self.pulse_thetas[j],
                 smear=self.dm_smear_samples[None, :],
+                tau=tau_nu[None, :],
             )
-
         if self.tau > 0:
-            self.pulse_pdf = apply_scatter_profile(
-                self.pulse_pdf,
-                chan_freqs=self.chan_freqs,
-                ref_freq=ref_freq,
-                tau=self.tau,
-                axis=0,
-            )
+            self.pulse_pdf /= self.pulse_pdf.max()
 
         if self.nscint != 0:
             self.pulse_pdf *= scintillation(
